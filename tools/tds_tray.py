@@ -363,6 +363,12 @@ def check_orders(announce: bool = True) -> None:
         for o in reversed(new):   # oldest first
             notify(f"New order: {o['title']}, {o['variant']} (${o['total']:,.2f}) for {o['name']}. "
                    f"Open TDS Admin to ship it.")
+        if new:
+            try:   # a sound too: Windows can hide the pop-up (Focus Assist, notifications off for Python)
+                import winsound
+                winsound.PlaySound("SystemNotification", winsound.SND_ALIAS | winsound.SND_ASYNC)
+            except Exception:
+                pass
 
 
 def _orders_poll_loop() -> None:

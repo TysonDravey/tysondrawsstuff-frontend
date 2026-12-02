@@ -1251,6 +1251,10 @@ class OrdersTab(ttk.Frame):
         super().__init__(master, padding=8)
         self.app, self.rows, self.shown, self.cur = app, [], [], None
         self.want: str | None = None   # order to select once loaded (from the tray)
+        self.loaded_at = 0.0
+        self.after(5 * 60 * 1000, self._auto)   # Stripe only (free); Strapi/Railway isn't touched
+        app.bind("<FocusIn>", lambda e: e.widget is app and self.rows and time.time() - self.loaded_at > 60
+                 and self.load(quiet=True), add="+")
         top = ttk.Frame(self)
         top.pack(fill="x")
         self.only_open = tk.BooleanVar(value=True)
@@ -1330,10 +1334,19 @@ class OrdersTab(ttk.Frame):
         self.status.pack(anchor="w")
 
     # ---- loading
-    def load(self):
-        self.status.config(text="Loading orders from Stripe…")
+    def _auto(self):
+        if self.rows:
+            self.load(quiet=True)
+        self.after(5 * 60 * 1000, self._auto)
+
+    def load(self, quiet: bool = False):
+        self.loaded_at = time.time()
+        if not quiet:
+            self.status.config(text="Loading orders from Stripe…")
 
         def done(rows):
+            if self.cur:   # keep the open order as is (don't wipe a tracking number being typed)
+                rows = [self.cur if o["id"] == self.cur["id"] else o for o in rows]
             self.rows = rows
             test = orders.test_mode()
             self.mode.config(text="  TEST MODE: test orders only (add STRIPE_ADMIN_KEY to .env.railway)  " if test else "")
@@ -1343,9 +1356,10 @@ class OrdersTab(ttk.Frame):
             self.refund_ok = ok
             self._refund_label()
 
-        self.app.run(orders.can_refund, can, lambda e: can(False))
-        self.app.run(orders.orders, done, lambda e: (self.status.config(text="Couldn't load orders"),
-                                                     self.app.show_error(e)))
+        if self.refund_ok is None or not quiet:
+            self.app.run(orders.can_refund, can, lambda e: can(False))
+        self.app.run(orders.orders, done, (lambda e: log(f"Order refresh failed: {e}")) if quiet else
+                     (lambda e: (self.status.config(text="Couldn't load orders"), self.app.show_error(e))))
 
     def draw(self):
         keep = self.cur["id"] if self.cur else None
