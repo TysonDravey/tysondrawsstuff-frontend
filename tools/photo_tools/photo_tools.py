@@ -489,19 +489,20 @@ class TemplatesTab(ttk.Frame):
         self.app.run(lambda: pm.make(art, t), done)
 
     def new(self):
-        f = filedialog.askopenfilename(title="Photo of someone holding a blank white sheet", filetypes=PHOTO_TYPES)
+        f = filedialog.askopenfilename(title="Template photo: someone holding a blank sheet, or a room with a "
+                                             "picture on the wall", filetypes=PHOTO_TYPES)
         if not f:
             return
         photo = pm.load_photo(f)
         CornerEditor(self, self.app, photo, pm.suggest_corners(photo), Path(f).stem.replace("_", " "),
-                     on_save=lambda label, corners: self._save_new(label, photo, corners, Path(f).name))
+                     on_save=lambda label, corners, opts: self._save_new(label, photo, corners, Path(f).name, opts))
 
-    def _save_new(self, label: str, photo: Image.Image, corners: list, source: str):
+    def _save_new(self, label: str, photo: Image.Image, corners: list, source: str, opts: dict):
         base = pm.slugify(label)
         name, n = base, 2
         while (pm.TEMPLATES / name).exists():
             name, n = f"{base}-{n}", n + 1
-        pm.save_template(name, label, photo, corners, source)
+        pm.save_template(name, label, photo, corners, source, **opts)
         self.refresh(select=name)
 
     def edit(self):
@@ -509,10 +510,11 @@ class TemplatesTab(ttk.Frame):
         if not t or t.legacy:
             return
         photo = Image.open(t.dir / "photo.png").convert("RGB")
-        src = json.loads((t.dir / "template.json").read_text(encoding="utf-8")).get("source", "")
-        CornerEditor(self, self.app, photo, t.corners, t.label,
-                     on_save=lambda label, corners: (pm.save_template(t.name, label, photo, corners, src),
-                                                     self.refresh(select=t.name)))
+        settings = pm.template_settings(t)
+        src = settings.pop("source")
+        CornerEditor(self, self.app, photo, t.corners, t.label, settings=settings,
+                     on_save=lambda label, corners, opts: (pm.save_template(t.name, label, photo, corners, src, **opts),
+                                                           self.refresh(select=t.name)))
 
     def rename(self):
         t = self.current()
@@ -537,14 +539,24 @@ class TemplatesTab(ttk.Frame):
 
 
 class CornerEditor(tk.Toplevel):
-    """Drag four dots onto the sheet's corners; the right side previews a painting on it."""
+    """Drag four dots onto the corners of the sheet (or of the picture on the wall); the right side previews
+    a painting there."""
     VIEW = (760, 700)
     LOUPE, ZOOM = 170, 4
 
-    def __init__(self, master, app: App, photo: Image.Image, corners: list, label: str, on_save):
+    def __init__(self, master, app: App, photo: Image.Image, corners: list, label: str, on_save,
+                 settings: dict | None = None):
         super().__init__(master)
         self.app, self.photo, self.on_save = app, photo, on_save
-        self.title("Template: put the dots on the sheet's corners")
+        self.title("Template: put the dots on the corners")
+        if settings is None:   # new photo: a white sheet found = held sheet, otherwise a wall picture
+            settings = {"kind": pm.SHEET if pm.find_sheet_corners(photo) else pm.WALL, **pm.WALL_DEFAULTS,
+                        "recolor_sides": True}
+        self.kind = tk.StringVar(value=settings["kind"])
+        self.brightness = tk.DoubleVar(value=settings["brightness"])
+        self.light = tk.DoubleVar(value=settings["light"])
+        self.recolor = tk.BooleanVar(value=settings.get("recolor_sides", True))
+        self._job = None
         self.pts = [tuple(map(float, p)) for p in corners]
         self.sel, self.drag, self.gen = 0, False, 0
         self.art = app.last_art
@@ -557,8 +569,8 @@ class CornerEditor(tk.Toplevel):
         ttk.Button(top, text="Save template", command=self.save).pack(side="right")
         ttk.Button(top, text="Cancel", command=self.destroy).pack(side="right", padx=6)
         ttk.Button(top, text="Find the sheet again", command=self.auto).pack(side="right", padx=6)
-        ttk.Label(self, text="Drag each dot onto a corner of the sheet (the paper's edge, not the fingers).  "
-                             "Tab: next dot · arrows: nudge (Shift ×10)", foreground="#555").pack(anchor="w", padx=8)
+        self.howto = ttk.Label(self, text="", foreground="#555")
+        self.howto.pack(anchor="w", padx=8)
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True)
         self.s = min(self.VIEW[0] / photo.width, self.VIEW[1] / photo.height)
@@ -571,9 +583,26 @@ class CornerEditor(tk.Toplevel):
         ttk.Label(right, text="Magnifier").pack(anchor="w")
         self.loupe = tk.Canvas(right, width=self.LOUPE, height=self.LOUPE, bg="#111", highlightthickness=0)
         self.loupe.pack(anchor="w")
-        ttk.Label(right, text="Preview (check the fingers are on top)").pack(anchor="w", pady=(10, 0))
+        kf = ttk.LabelFrame(right, text="What's in the photo", padding=6)
+        kf.pack(fill="x", pady=(10, 0))
+        ttk.Radiobutton(kf, text="Someone holding a blank sheet (fingers stay on top)", value=pm.SHEET,
+                        variable=self.kind, command=self.kind_changed).pack(anchor="w")
+        ttk.Radiobutton(kf, text="A picture or frame on a wall (the whole area is replaced)", value=pm.WALL,
+                        variable=self.kind, command=self.kind_changed).pack(anchor="w")
+        self.wallbox = ttk.Frame(kf)
+        for text, var, lo, hi in (("Brightness", self.brightness, 0.6, 1.2), ("Room light", self.light, 0.0, 1.0)):
+            row = ttk.Frame(self.wallbox)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=text, width=11).pack(side="left")
+            ttk.Scale(row, from_=lo, to=hi, variable=var, command=lambda _v: self.preview_soon()
+                      ).pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(self.wallbox, text="Recolour the old picture's canvas edges", variable=self.recolor,
+                        command=self.preview).pack(anchor="w")
+        ttk.Label(right, text="Preview").pack(anchor="w", pady=(8, 0))
         self.prev = ttk.Label(right, text="…")
         self.prev.pack(anchor="w")
+        self.hint = ttk.Label(right, text="", foreground="#a33", wraplength=380, justify="left")
+        self.hint.pack(anchor="w")
         row = ttk.Frame(right)
         row.pack(anchor="w", pady=4)
         ttk.Button(row, text="Try a different painting…", command=self.pick_art).pack(side="left")
@@ -586,7 +615,7 @@ class CornerEditor(tk.Toplevel):
             self.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 1))
             self.bind(f"<Shift-{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 10))
         self.select(0)
-        self.preview()
+        self.kind_changed()
         self.transient(master.winfo_toplevel())
         self.grab_set()
         self.focus_set()
@@ -628,20 +657,47 @@ class CornerEditor(tk.Toplevel):
         self.loupe.create_line(c, 0, c, self.LOUPE, fill="#ff3b6b")
         self.loupe.create_line(0, c, self.LOUPE, c, fill="#ff3b6b")
 
+    def kind_changed(self):
+        wall = self.kind.get() == pm.WALL
+        if wall:
+            self.wallbox.pack(fill="x", pady=(4, 0))
+        else:
+            self.wallbox.pack_forget()
+        self.howto.config(text=("Drag each dot onto a corner of the picture's front (inside its frame, if it has one)."
+                                if wall else "Drag each dot onto a corner of the sheet (the paper's edge, not the fingers).")
+                          + "  Tab: next dot · arrows: nudge (Shift ×10)")
+        self.preview()
+
+    def options(self) -> dict:
+        return {"kind": self.kind.get(), "brightness": round(self.brightness.get(), 3),
+                "light": round(self.light.get(), 3), "recolor_sides": self.recolor.get()}
+
+    def preview_soon(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(250, self.preview)
+
     def preview(self):
         self.gen += 1
-        gen, pts, photo = self.gen, self.order(), self.photo
+        gen, pts, photo, o = self.gen, self.order(), self.photo, self.options()   # Tk values: read here
         w, h = pm.quad_size(pts)
         art = self.art if self.art is not None else sample_art(pm.shape_of(w, h))
 
         def work():
-            mask, shade = pm.analyse(photo, pts)
-            return pm.render(art, photo, mask, shade, pts)
+            mask, shade = pm.analyse(photo, pts, o["kind"], o["brightness"], o["light"])
+            wall = o["kind"] == pm.WALL
+            sides = pm.canvas_sides(photo, pts) if wall and o["recolor_sides"] else None
+            paper = None if wall else pm.paper_share(photo, pts)
+            return pm.render(art, photo, mask, shade, pts, sides=sides), paper
 
-        def done(im):
+        def done(res):
+            im, paper = res
             if gen == self.gen and self.winfo_exists():
                 self._prev = thumb(im, (380, 520))
                 self.prev.config(image=self._prev, text="")
+                self.hint.config(text="This area isn't a blank sheet, so nothing shows. For a picture hanging on a "
+                                      "wall, choose \u201cA picture or frame on a wall\u201d above."
+                                 if paper is not None and paper < 0.3 else "")
 
         self.app.run(work, done)
 
@@ -698,7 +754,7 @@ class CornerEditor(tk.Toplevel):
         if w < 40 or h < 40:
             messagebox.showinfo("Template", "The sheet is too small; drag the dots onto its corners.", parent=self)
             return
-        self.on_save(label, self.order())
+        self.on_save(label, self.order(), self.options())
         self.destroy()
 
 

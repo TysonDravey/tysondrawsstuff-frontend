@@ -18,5 +18,31 @@
       717.9
     ]
   ],
+  "kind": "wall",
+  "brightness": 0.95,
+  "light": 0.5,
+  "recolor_sides": true,
+  "sides_old": [
+    [
+      161.6,
+      65.2,
+      57.8
+    ],
+    [
+      140.8,
+      27.4,
+      24.6
+    ],
+    [
+      72.7,
+      18.7,
+      19.2
+    ],
+    [
+      145.3,
+      32.7,
+      28.5
+    ]
+  ],
   "source": "Moody Red Mask Painting Interior.png"
 }

@@ -6,7 +6,8 @@ photo.png, mask.png (where the sheet shows, fingers cut out), shade.png (the roo
 template.json (label and the sheet's four corners). `make` prints the painting onto the sheet: the whole
 sheet covered corner to corner, shaded by the room light, fingers kept on top. New templates are made in the
 Photo Tools window (tools/photo_tools/photo_tools.py: Templates > New template) by dragging four dots onto
-the sheet's corners; the sheet can be at an angle.
+the sheet's corners; the sheet can be at an angle. A template can also be a WALL one (a room photo with a
+picture or frame hanging): then the whole area between the dots is replaced, lit like the wall around it.
 
     tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py templates            # list them
     tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py build [NAME…]       # redo mask/shade after changing a photo
@@ -218,8 +219,8 @@ def grow_sheet(a: np.ndarray, x0: int, y0: int, w: int, h: int):
     return x0, y0, x1 - x0 + 1, y1 - y0 + 1, paper
 
 
-def suggest_corners(photo: Image.Image) -> list[list[float]]:
-    """A first guess at the sheet's corners (the biggest white rectangle), for the dots to start from."""
+def find_sheet_corners(photo: Image.Image) -> list[list[float]] | None:
+    """The corners of a blank white sheet in the photo (the biggest white rectangle), or None."""
     W, H = photo.size
     try:
         a = np.asarray(photo.convert("RGB")).astype(float)
@@ -229,7 +230,13 @@ def suggest_corners(photo: Image.Image) -> list[list[float]]:
             return [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
     except (IndexError, ValueError):
         pass
-    return [[W * .3, H * .3], [W * .7, H * .3], [W * .7, H * .7], [W * .3, H * .7]]
+    return None
+
+
+def suggest_corners(photo: Image.Image) -> list[list[float]]:
+    """Where the dots start: the white sheet if one is found, else a box in the middle."""
+    W, H = photo.size
+    return find_sheet_corners(photo) or [[W * .3, H * .3], [W * .7, H * .3], [W * .7, H * .7], [W * .3, H * .7]]
 
 
 def load_photo(path: str | Path) -> Image.Image:
@@ -255,29 +262,181 @@ def _mask_and_shade(a: np.ndarray, sheet: np.ndarray, region: Image.Image) -> tu
     return m, Image.fromarray(np.clip(shade * 200, 0, 255).astype(np.uint8))
 
 
-def analyse(photo: Image.Image, corners: list) -> tuple[Image.Image, Image.Image]:
-    """Mask and shade for a sheet with these four corners (any angle)."""
+SHEET, WALL = "sheet", "wall"   # template kinds: a held blank sheet / a painting or frame on a wall
+WALL_DEFAULTS = {"brightness": 0.95, "light": 0.5}
+
+
+def paper_share(photo: Image.Image, corners: list) -> float:
+    """How much of the area between the corners looks like blank paper (near 1 for a held sheet)."""
+    region = Image.new("L", photo.size, 0)
+    ImageDraw.Draw(region).polygon([tuple(p) for p in corners], fill=255)
+    inside = np.asarray(region) > 0
+    if not inside.any():
+        return 0.0
+    return float(paperish(np.asarray(photo.convert("RGB")).astype(float))[inside].mean())
+
+
+def _soft_quad(size: tuple[int, int], corners: list, k: int = 4) -> Image.Image:
+    """The area between the corners, with anti-aliased edges (drawn k× larger, then scaled down)."""
+    big = Image.new("L", (size[0] * k, size[1] * k), 0)
+    ImageDraw.Draw(big).polygon([(x * k, y * k) for x, y in corners], fill=255)
+    return big.resize(size, Image.LANCZOS)
+
+
+def _wall_shade(a: np.ndarray, corners: list, brightness: float, light: float) -> Image.Image:
+    """Light for a wall-hung piece. The old picture can't be used (it would print through), so the wall
+    just outside the frame is read and carried across the area: a spotlight above gives a glow at the top.
+    `light` 0 = flat, 1 = the full wall gradient; `brightness` scales it all."""
+    lum = a.mean(-1)
+    inside = np.asarray(_soft_quad((a.shape[1], a.shape[0]), corners, 1)) > 0
+    w, h = quad_size(corners)
+    k = max(6, round(min(w, h) * 0.06))
+    near = smooth(inside.astype(float), r=k, passes=1) > 1e-3        # inside + a band k px around it
+    edge = smooth(inside.astype(float), r=3, passes=1) > 1e-3        # skip the frame's own edge
+    ring = near & ~edge
+    r = max(20, round(max(w, h) / 5))   # 3 passes reach ~3r: past the middle, so the whole area gets the wall light
+    num, den = smooth(lum * ring, r=r), smooth(ring.astype(float), r=r)
+    field = np.where(den > 1e-9, num / np.maximum(den, 1e-9), np.nan)
+    mean = np.nanmean(field[inside]) if np.isfinite(field[inside]).any() else 1.0
+    rel = np.nan_to_num(field / max(mean, 1e-3), nan=1.0)
+    shade = np.clip(brightness * (1 + light * (rel - 1)), 0.4, 1.25)
+    return Image.fromarray(np.clip(shade * 200, 0, 255).astype(np.uint8))
+
+
+EDGE_PX = 6   # how deep (px) along each edge the painting's colour is sampled
+
+
+def _segment_dist(px: np.ndarray, p, q) -> np.ndarray:
+    p, q = np.asarray(p, float), np.asarray(q, float)
+    d = q - p
+    t = np.clip(((px - p) @ d) / max(d @ d, 1e-9), 0, 1)
+    return np.hypot(*(px - (p + t[:, None] * d)).T)
+
+
+def canvas_sides(photo: Image.Image, corners: list) -> dict | None:
+    """The old picture's canvas sides and rim just outside the corners (a gallery-wrapped canvas shows its
+    side; the dots rarely sit exactly on the edge). Pixels there that have the colour of the old picture's
+    nearest edge are recoloured to the new painting's edge in render(); a frame or the wall won't match, so
+    they stay. Returns {"edge": per-pixel nearest edge 1-4 (0 = none), "weight": 0-1, "old": edge colours}."""
     a = np.asarray(photo.convert("RGB")).astype(float)
+    H, W = a.shape[:2]
+    inside = np.asarray(_soft_quad((W, H), corners, 1)) > 0
+    w, h = quad_size(corners)
+    k = max(4, round(min(w, h) * 0.035))
+    band = (smooth(inside.astype(float), r=k, passes=1) > 1e-3) & ~inside
+    ys, xs = np.nonzero(band)
+    yi, xi = np.nonzero(inside)
+    if not len(ys) or not len(yi):
+        return None
+    edges = [(corners[i], corners[(i + 1) % 4]) for i in range(4)]   # top, right, bottom, left
+    # the old picture's colour along each edge (just inside it)
+    pin = np.stack([xi, yi], 1).astype(float)
+    din = np.stack([_segment_dist(pin, p, q) for p, q in edges])
+    old = []
+    for i in range(4):
+        sel = (din[i] <= EDGE_PX) & (din[i] == din.min(0))
+        old.append(a[yi[sel], xi[sel]].mean(0) if sel.any() else a[yi, xi].mean(0))
+    old = np.array(old)
+    # nearest edge for each band pixel, and how much it looks like that edge (hue/saturation, not brightness:
+    # the side is in shadow)
+    pb = np.stack([xs, ys], 1).astype(float)
+    dist = np.stack([_segment_dist(pb, p, q) for p, q in edges])
+    near = dist.argmin(0)
+    pix = a[ys, xs]
+    # Same hue as the old edge, and about as colourful (the side is in shadow, so darker and often deeper
+    # in colour: brightness and depth are ignored). Greyish walls and frames don't qualify.
+    def hue_sat(c):
+        mx, mn = c.max(-1), c.min(-1)
+        dl = np.maximum(mx - mn, 1e-6)
+        r, g, b = c[..., 0], c[..., 1], c[..., 2]
+        hue = np.where(mx == r, ((g - b) / dl) % 6, np.where(mx == g, (b - r) / dl + 2, (r - g) / dl + 4)) * 60
+        return hue, (mx - mn) / np.maximum(mx, 1e-6)
+    hp, sp = hue_sat(pix)
+    ho, so = hue_sat(old)
+    dh = np.abs((hp - ho[near] + 180) % 360 - 180)
+    like = (np.clip((35 - dh) / 20, 0, 1)                      # within 15° of the old edge's hue, gone by 35°
+            * np.clip((sp - 0.65 * so[near]) / (0.2 * so[near] + 1e-6), 0, 1)  # about as colourful (a wall
+            #                                       tinted by the old picture's glow is much less so)
+            * (so[near] > 0.25) * (pix.max(1) > 12))            # old edge grey / pixel black: can't tell
+    fade = np.clip(1.5 - dist.min(0) / k, 0, 1)                         # soften towards the band's outside
+    # A canvas side only shows on an edge nearer the camera, which looks longer than the opposite edge.
+    # Other edges just have a hairline rim (the dots are never exactly on the edge): keep to that there, or
+    # the wall's glow around the picture gets tinted too.
+    dmin = dist.min(0)
+    lengths = [float(np.hypot(q[0] - p[0], q[1] - p[1])) for p, q in edges]
+    for i in range(4):
+        if lengths[i] < lengths[(i + 2) % 4] * 1.02:    # not the nearer of the pair: no side visible here
+            like[(near == i) & (dmin > 4)] = 0
+    edge = np.zeros((H, W), np.uint8)
+    weight = np.zeros((H, W), float)
+    edge[ys, xs] = near + 1
+    weight[ys, xs] = like * fade
+    if weight.max() < 0.05:
+        return None
+    return {"edge": edge, "weight": smooth(weight, r=1, passes=1), "old": old.round(1).tolist()}
+
+
+def save_sides(d: Path, sides: dict | None) -> None:
+    for f in ("sides_edge.png", "sides_weight.png"):
+        (d / f).unlink(missing_ok=True)
+    if sides:
+        Image.fromarray(sides["edge"]).save(d / "sides_edge.png")
+        Image.fromarray(np.clip(sides["weight"] * 255, 0, 255).astype(np.uint8)).save(d / "sides_weight.png")
+
+
+def load_sides(d: Path, meta: dict) -> dict | None:
+    if not meta.get("sides_old") or not (d / "sides_edge.png").exists():
+        return None
+    return {"edge": np.asarray(Image.open(d / "sides_edge.png")),
+            "weight": np.asarray(Image.open(d / "sides_weight.png")).astype(float) / 255, "old": meta["sides_old"]}
+
+
+def analyse(photo: Image.Image, corners: list, kind: str = SHEET,
+            brightness: float = WALL_DEFAULTS["brightness"], light: float = WALL_DEFAULTS["light"]
+            ) -> tuple[Image.Image, Image.Image]:
+    """Mask and shade for the area with these four corners (any angle).
+    SHEET: a held blank sheet; only its paper shows the painting, so fingers stay on top.
+    WALL: a picture or frame on a wall; the whole area is replaced."""
+    a = np.asarray(photo.convert("RGB")).astype(float)
+    if kind == WALL:
+        return _soft_quad(photo.size, corners), _wall_shade(a, corners, brightness, light)
     region = Image.new("L", photo.size, 0)
     ImageDraw.Draw(region).polygon([tuple(p) for p in corners], fill=255)
     sheet = (np.asarray(region) > 0) & paperish(a)
     return _mask_and_shade(a, sheet, region)
 
 
-def save_template(name: str, label: str, photo: Image.Image, corners: list, source: str = "") -> Template:
+def save_template(name: str, label: str, photo: Image.Image, corners: list, source: str = "",
+                  kind: str = SHEET, brightness: float = WALL_DEFAULTS["brightness"],
+                  light: float = WALL_DEFAULTS["light"], recolor_sides: bool = True) -> Template:
     """Write a new (or re-cornered) template. `photo` should come from load_photo()."""
     d = TEMPLATES / name
     d.mkdir(parents=True, exist_ok=True)
-    mask, shade = analyse(photo, corners)
+    mask, shade = analyse(photo, corners, kind, brightness, light)
     photo.convert("RGB").save(d / "photo.png")
     mask.save(d / "mask.png")
     shade.save(d / "shade.png")
     corners = [[round(float(x), 1), round(float(y), 1)] for x, y in corners]
-    meta = {"label": label, "corners": corners}
+    meta = {"label": label, "corners": corners, "kind": kind}
+    sides = canvas_sides(photo, corners) if kind == WALL and recolor_sides else None
+    save_sides(d, sides)
+    if kind == WALL:
+        meta.update(brightness=round(float(brightness), 3), light=round(float(light), 3),
+                    recolor_sides=bool(recolor_sides))
+        if sides:
+            meta["sides_old"] = sides["old"]
     if source:
         meta["source"] = source
     (d / "template.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return template(name)
+
+
+def template_settings(t: "Template") -> dict:
+    """kind / brightness / light as saved (older templates are all held sheets)."""
+    m = json.loads((t.dir / "template.json").read_text(encoding="utf-8"))
+    return {"kind": m.get("kind", SHEET), "brightness": m.get("brightness", WALL_DEFAULTS["brightness"]),
+            "light": m.get("light", WALL_DEFAULTS["light"]), "source": m.get("source", ""),
+            "recolor_sides": m.get("recolor_sides", True)}
 
 
 def delete_template(name: str) -> None:
@@ -288,7 +447,9 @@ def rebuild(t: Template) -> None:
     """Redo mask and shade from photo.png (after editing the photo)."""
     photo = Image.open(t.dir / "photo.png").convert("RGB")
     if not t.rect:
-        save_template(t.name, t.label, photo, t.corners)
+        opts = template_settings(t)
+        save_template(t.name, t.label, photo, t.corners, opts["source"], opts["kind"], opts["brightness"],
+                      opts["light"], opts["recolor_sides"])
         return
     # The original studio templates: the sheet is found automatically (front-on rectangle).
     a = np.asarray(photo).astype(float)
@@ -330,12 +491,13 @@ def make(art: Image.Image, tpl: Template | str | None = None) -> Image.Image:
     """The painting on the sheet. `tpl`: a Template, a template name, or None for the default that fits."""
     art = art.convert("RGB")
     t = tpl if isinstance(tpl, Template) else template(tpl) if tpl else default_for(art)
+    meta = json.loads((t.dir / "template.json").read_text(encoding="utf-8"))
     return render(art, Image.open(t.dir / "photo.png"), Image.open(t.dir / "mask.png"),
-                  Image.open(t.dir / "shade.png"), t.corners, t.rect)
+                  Image.open(t.dir / "shade.png"), t.corners, t.rect, load_sides(t.dir, meta))
 
 
 def render(art: Image.Image, photo: Image.Image, mask: Image.Image, shade_img: Image.Image, corners: list,
-           rect: list | None = None) -> Image.Image:
+           rect: list | None = None, sides: dict | None = None) -> Image.Image:
     """make() without the template files (the template editor previews unsaved corners with this)."""
     art, photo, mask = art.convert("RGB"), photo.convert("RGB"), mask.convert("L")
     shade = np.asarray(shade_img.convert("L")).astype(float) / 200.0
@@ -355,7 +517,19 @@ def render(art: Image.Image, photo: Image.Image, mask: Image.Image, shade_img: I
         painted[inside] = (a * shade[..., None])[inside]
 
     painted = Image.fromarray(np.clip(painted, 0, 255).astype(np.uint8))
-    return Image.composite(painted, photo, mask)
+    out = Image.composite(painted, photo, mask)
+    if sides and not rect:   # the old picture's canvas sides/rim (outside the mask), recoloured to the new edges
+        fa = np.asarray(flat).astype(float)
+        e = EDGE_PX
+        new = np.array([fa[:e].mean((0, 1)), fa[:, -e:].mean((0, 1)), fa[-e:].mean((0, 1)), fa[:, :e].mean((0, 1))])
+        ratio = np.clip(new / np.maximum(np.array(sides["old"], float), 8.0), 0.15, 5.0)
+        idx = sides["edge"].astype(int)
+        on = (idx > 0) & (np.asarray(mask) < 255)
+        o = np.asarray(out).astype(float)
+        wgt = sides["weight"][on][:, None]
+        o[on] = o[on] * (1 + wgt * (ratio[idx[on] - 1] - 1))
+        out = Image.fromarray(np.clip(o, 0, 255).astype(np.uint8))
+    return out
 
 
 def make_for(slug: str, tpl: str | None = None) -> Path | None:
