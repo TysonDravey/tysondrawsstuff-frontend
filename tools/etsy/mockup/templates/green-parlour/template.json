@@ -1,0 +1,41 @@
+{
+  "label": "Green parlour (candles)",
+  "kind": "room",
+  "corners": [
+    [
+      230.0,
+      25.0
+    ],
+    [
+      1290.0,
+      25.0
+    ],
+    [
+      1290.0,
+      400.0
+    ],
+    [
+      230.0,
+      400.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1380.0,
+      175.0
+    ],
+    "p2": [
+      1380.0,
+      900.0
+    ],
+    "inches": 80.0
+  },
+  "hang": [
+    757.0,
+    395.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "chatgpt room"
+}

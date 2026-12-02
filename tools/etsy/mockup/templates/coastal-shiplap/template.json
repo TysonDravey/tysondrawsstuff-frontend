@@ -1,0 +1,41 @@
+{
+  "label": "Coastal shiplap (white)",
+  "kind": "room",
+  "corners": [
+    [
+      175.0,
+      25.0
+    ],
+    [
+      1395.0,
+      25.0
+    ],
+    [
+      1395.0,
+      610.0
+    ],
+    [
+      175.0,
+      610.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1158.0,
+      632.0
+    ],
+    "p2": [
+      1158.0,
+      935.0
+    ],
+    "inches": 30.0
+  },
+  "hang": [
+    768.0,
+    560.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "fa76b30d-image.png"
+}

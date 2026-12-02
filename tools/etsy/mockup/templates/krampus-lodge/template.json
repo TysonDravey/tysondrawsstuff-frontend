@@ -1,0 +1,41 @@
+{
+  "label": "Krampus lodge (stone wall)",
+  "kind": "room",
+  "corners": [
+    [
+      690.0,
+      40.0
+    ],
+    [
+      1160.0,
+      40.0
+    ],
+    [
+      1160.0,
+      285.0
+    ],
+    [
+      690.0,
+      285.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      240.0,
+      690.0
+    ],
+    "p2": [
+      240.0,
+      975.0
+    ],
+    "inches": 21.0
+  },
+  "hang": [
+    925.0,
+    280.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "82e611cc-image.png"
+}

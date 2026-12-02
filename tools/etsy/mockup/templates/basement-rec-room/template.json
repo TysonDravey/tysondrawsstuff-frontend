@@ -1,0 +1,41 @@
+{
+  "label": "Basement rec room (70s panelling)",
+  "kind": "room",
+  "corners": [
+    [
+      300.0,
+      205.0
+    ],
+    [
+      1130.0,
+      205.0
+    ],
+    [
+      1130.0,
+      640.0
+    ],
+    [
+      300.0,
+      640.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1000.0,
+      125.0
+    ],
+    "p2": [
+      1000.0,
+      770.0
+    ],
+    "inches": 84.0
+  },
+  "hang": [
+    800.0,
+    480.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "01088d36-image.png"
+}

@@ -1,0 +1,41 @@
+{
+  "label": "S\u00e9ance parlour (purple damask)",
+  "kind": "room",
+  "corners": [
+    [
+      300.0,
+      20.0
+    ],
+    [
+      1360.0,
+      20.0
+    ],
+    [
+      1360.0,
+      500.0
+    ],
+    [
+      300.0,
+      500.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      890.0,
+      600.0
+    ],
+    "p2": [
+      1060.0,
+      600.0
+    ],
+    "inches": 18.0
+  },
+  "hang": [
+    700.0,
+    440.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "bd700fac-image.png"
+}

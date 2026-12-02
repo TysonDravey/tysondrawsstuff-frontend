@@ -1,0 +1,41 @@
+{
+  "label": "Leather nook (dark brown)",
+  "kind": "room",
+  "corners": [
+    [
+      300.0,
+      30.0
+    ],
+    [
+      1185.0,
+      30.0
+    ],
+    [
+      1185.0,
+      640.0
+    ],
+    [
+      300.0,
+      640.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1250.0,
+      163.0
+    ],
+    "p2": [
+      1250.0,
+      888.0
+    ],
+    "inches": 80.0
+  },
+  "hang": [
+    825.0,
+    619.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "chatgpt room"
+}

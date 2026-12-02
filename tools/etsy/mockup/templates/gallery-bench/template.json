@@ -1,0 +1,41 @@
+{
+  "label": "Gallery wall with bench",
+  "kind": "room",
+  "corners": [
+    [
+      115.0,
+      95.0
+    ],
+    [
+      1370.0,
+      95.0
+    ],
+    [
+      1370.0,
+      715.0
+    ],
+    [
+      115.0,
+      715.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1105.0,
+      732.0
+    ],
+    "p2": [
+      1105.0,
+      880.0
+    ],
+    "inches": 18.0
+  },
+  "hang": [
+    770.0,
+    560.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "947ed33d-image.png"
+}

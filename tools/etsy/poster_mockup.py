@@ -75,13 +75,16 @@ def poster_photo(p: dict) -> dict | None:
 
 
 def upload_name(slug: str, t: "Template") -> str:
-    return f"{slug}-{STUDIO_TAG}--{t.name}.jpg"
+    # Room photos get their own tag: the site's ?view=poster opens on the first *studio-poster* photo.
+    return f"{slug}-{'room-photo' if t.kind == 'room' else STUDIO_TAG}--{t.name}.jpg"
 
 
 def template_of(image_name: str) -> str | None:
     """Which template made this Strapi photo: its name, "legacy" for the older SLUG-studio-poster.jpg files
     (made with the original studio templates), or None for photos that aren't ours."""
     stem = image_name.rsplit(".", 1)[0]
+    if "-room-photo--" in stem:
+        return stem.split("-room-photo--", 1)[1]
     if f"-{STUDIO_TAG}--" in stem:
         return stem.split(f"-{STUDIO_TAG}--", 1)[1]
     return "legacy" if STUDIO_TAG in stem else None
@@ -101,6 +104,7 @@ class Template:
     corners: list            # [[x, y]] TL, TR, BR, BL on photo.png
     rect: list | None        # [x, y, w, h] for the original front-on templates (drawn the old way, pixel-exact)
     legacy: bool
+    kind: str = "sheet"      # sheet (held), wall (picture on a wall replaced), room (empty wall, true size)
 
     @property
     def dir(self) -> Path:
@@ -112,6 +116,8 @@ class Template:
 
     @property
     def orientation(self) -> str:
+        if self.kind == "room":
+            return "any"
         w, h = self.size
         return shape_of(w, h)
 
@@ -133,7 +139,8 @@ def templates() -> list[Template]:
         if not f.exists():
             continue
         m = json.loads(f.read_text(encoding="utf-8"))
-        out.append(Template(d.name, m.get("label") or d.name, m["corners"], m.get("rect"), bool(m.get("legacy"))))
+        out.append(Template(d.name, m.get("label") or d.name, m["corners"], m.get("rect"), bool(m.get("legacy")),
+                            m.get("kind", "sheet")))
     # the original studio ones first, then the rest by name
     return sorted(out, key=lambda t: (not t.legacy, t.name))
 
@@ -146,10 +153,11 @@ def template(name: str) -> Template:
 
 
 def fitting(art: Image.Image) -> list[Template]:
-    """Templates whose sheet has the painting's shape (portrait/landscape); all of them if none do."""
+    """Templates whose sheet has the painting's shape (portrait/landscape), plus the room ones (any shape);
+    all of them if none do."""
     shape = shape_of(art.width, art.height)
     ts = templates()
-    return [t for t in ts if t.orientation == shape] or ts
+    return [t for t in ts if t.orientation in (shape, "any")] or ts
 
 
 def default_for(art: Image.Image) -> Template:
@@ -468,6 +476,181 @@ def rebuild(t: Template) -> None:
     print(f"{t.name}: sheet at x={x0} y={y0} {w}x{h} (ratio {w / h:.3f})")
 
 
+# --------------------------------------------------------------------------- room templates (true size)
+#
+# A photo of a room with an EMPTY wall. template.json holds:
+#   corners  the free wall area where art may hang (TL, TR, BR, BL; a real rectangle on the wall)
+#   measure  {"p1": [x, y], "p2": [x, y], "inches": 80}: a line on something flush with the wall (a door)
+#   hang     [x, y]: where the bottom centre of a painting goes (big pieces grow upward from it)
+#   light, brightness (None = from the wall), depth (canvas depth, inches)
+# The painting is drawn at its real size (from its description), with its canvas sides in perspective, a
+# drop shadow away from the room's light and a contact shadow where it meets the wall.
+
+ROOM = "room"
+ROOM_DEFAULTS = {"light": 0.5, "brightness": None, "depth": 1.5}
+ROOM_TAG = "room-photo"                    # uploaded as SLUG-room-photo--TEMPLATE.jpg
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[\"”″']?\s*[x×]\s*(\d+(?:\.\d+)?)", re.I)
+UNIT = [(0, 0), (1, 0), (1, 1), (0, 1)]
+
+
+class TooBig(ValueError):
+    pass
+
+
+def painting_size(p: dict) -> tuple[float, float] | None:
+    """The painting's size in inches from its description ("16 × 20″"), as (a, b) in the order written."""
+    m = SIZE_RE.search(p.get("description") or "")
+    return (float(m.group(1)), float(m.group(2))) if m else None
+
+
+def oriented(size: tuple[float, float] | None, art: Image.Image) -> tuple[float, float]:
+    """(width, height) in inches, the long side along the photo's long side; 16 × 20 if unknown."""
+    a, b = sorted(size or (16.0, 20.0))
+    return (b, a) if art.width > art.height else (a, b)
+
+
+def _ap(c, x, y):
+    a, b, cc, d, e, f, g, h = c
+    den = g * x + h * y + 1
+    return (a * x + b * y + cc) / den, (d * x + e * y + f) / den
+
+
+def room_frame(meta: dict) -> dict:
+    """The wall's coordinates in inches: size of the free area, inches→photo and photo→inches maps."""
+    C = [tuple(p) for p in meta["corners"]]
+    fwd, inv = coeffs(UNIT, C), coeffs(C, UNIT)       # unit square → photo, photo → unit square
+    qw, qh = quad_size(C)
+    asp = qh / max(qw, 1e-6)
+    m = meta["measure"]
+    u1, u2 = _ap(inv, *m["p1"]), _ap(inv, *m["p2"])
+    span = float(np.hypot(u2[0] - u1[0], asp * (u2[1] - u1[1])))
+    W = float(m["inches"]) / max(span, 1e-6)
+    H = asp * W
+    hu = _ap(inv, *meta["hang"])
+    return {"W": W, "H": H, "ppi": qw / W, "hang": (hu[0] * W, hu[1] * H),
+            "to_img": lambda x, y: _ap(fwd, x / W, y / H), "to_wall": lambda x, y: (lambda u: (u[0] * W, u[1] * H))(_ap(inv, x, y))}
+
+
+def _wall_light(a: np.ndarray, corners: list) -> np.ndarray:
+    """The wall's brightness, smoothed (the free area is bare wall, so it's the room's light itself)."""
+    region = (np.asarray(_soft_quad((a.shape[1], a.shape[0]), corners, 1)) > 0).astype(float)
+    w, h = quad_size(corners)
+    r = max(12, round(min(w, h) / 8))
+    lum = a.mean(-1)
+    num, den = smooth(lum * region, r=r), smooth(region, r=r)
+    return np.where(den > 1e-6, num / np.maximum(den, 1e-6), np.nan)
+
+
+def _sample(field: np.ndarray, x: float, y: float) -> float:
+    H, W = field.shape
+    v = field[int(np.clip(y, 0, H - 1)), int(np.clip(x, 0, W - 1))]
+    return float(v) if np.isfinite(v) else float(np.nanmean(field))
+
+
+def placement(meta: dict, size_in: tuple[float, float]) -> tuple[float, float, float, float]:
+    """Where the painting hangs, in wall inches (x0, y0, w, h): bottom centre on the hang point, kept inside
+    the free area. Raises TooBig if it doesn't fit."""
+    fr = room_frame(meta)
+    w, h = size_in
+    if w > fr["W"] + 0.01 or h > fr["H"] + 0.01:
+        raise TooBig(f"A {w:g} × {h:g}″ painting is too big for this wall ({fr['W']:.0f} × {fr['H']:.0f}″ free).")
+    hx, hy = fr["hang"]
+    x0 = float(np.clip(hx - w / 2, 0, fr["W"] - w))
+    y0 = float(np.clip(hy - h, 0, fr["H"] - h))
+    return x0, y0, w, h
+
+
+def render_room(art: Image.Image, photo: Image.Image, meta: dict, size_in: tuple[float, float]) -> Image.Image:
+    art, photo = art.convert("RGB"), photo.convert("RGB")
+    fr = room_frame(meta)
+    x0, y0, w, h = placement(meta, size_in)
+    depth = float(meta.get("depth") or ROOM_DEFAULTS["depth"])
+    light = float(meta.get("light", ROOM_DEFAULTS["light"]))
+    a = np.asarray(photo).astype(float)
+    Wp, Hp = photo.size
+
+    B = [fr["to_img"](x, y) for x, y in ((x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h))]  # on the wall
+    ppi = float(np.hypot(B[1][0] - B[0][0], B[1][1] - B[0][1])) / w
+    c = (Wp / 2, Hp / 2)                      # camera straight ahead of the photo's centre
+    Z = 1.2 * Wp / ppi                        # camera distance (inches), for a normal ~45° lens
+    k = Z / (Z - depth)
+    F = [(c[0] + (x - c[0]) * k, c[1] + (y - c[1]) * k) for x, y in B]  # the canvas front, `depth` off the wall
+
+    field = _wall_light(a, meta["corners"])
+    wall_mean = float(np.nanmean(field))
+    bright = meta.get("brightness")
+    bright = float(bright) if bright else float(np.clip(0.45 + 0.6 * wall_mean / 255, 0.55, 1.0))   # dim room, dimmer art
+
+    # --- shadows on the wall: away from the light (brighter side of the wall), a little downward
+    cx, cy = np.mean([p[0] for p in B]), np.mean([p[1] for p in B])
+    span = max(abs(B[1][0] - B[0][0]), 20)
+    fl, fr_, ft, fb = (_sample(field, cx - span, cy), _sample(field, cx + span, cy),
+                       _sample(field, cx, cy - span), _sample(field, cx, cy + span))
+    lx, ly = (fr_ - fl) / max(fr_ + fl, 1), (fb - ft) / max(fb + ft, 1)    # towards the light
+    dvec = np.array([-lx, -ly])
+    n = float(np.hypot(*dvec))
+    dvec = dvec / n if n > 0.02 else np.array([0.0, 1.0])
+    off = dvec * depth * ppi * 0.45 + np.array([0.0, depth * ppi * 0.45])
+    shadow = Image.new("L", photo.size, 0)
+    ImageDraw.Draw(shadow).polygon([(x + off[0], y + off[1]) for x, y in F], fill=255)
+    shadow = np.asarray(shadow.filter(ImageFilter.GaussianBlur(depth * ppi * 0.5 + 2))).astype(float) / 255
+    contact = Image.new("L", photo.size, 0)
+    ImageDraw.Draw(contact).polygon([(x, y + ppi * 0.1) for x, y in B], fill=255)
+    contact = np.asarray(contact.filter(ImageFilter.GaussianBlur(ppi * 0.15 + 1))).astype(float) / 255
+    dark = np.maximum(0.7 * shadow, 0.5 * contact)
+    out = a * (1 - dark[..., None])
+
+    # --- the painting, at the size it will be on screen
+    fw, fh = (max(8, round(v)) for v in quad_size(F))
+    flat = np.asarray(cover(art, fw, fh)).astype(float)
+    rel = np.nan_to_num(field / max(_sample(field, cx, cy), 1e-3), nan=1.0)
+    shade = np.clip(bright * (1 + light * (rel - 1)), 0.35, 1.3)
+    flat_img = Image.fromarray(np.clip(flat, 0, 255).astype(np.uint8))
+
+    def paste(src: Image.Image, src_pts, dst_pts, dim: float):
+        nonlocal out
+        warped = np.asarray(src.transform(photo.size, Image.PERSPECTIVE, coeffs(dst_pts, src_pts), Image.BICUBIC)
+                            ).astype(float)
+        m = np.asarray(_soft_quad(photo.size, dst_pts)).astype(float)[..., None] / 255
+        out = out * (1 - m) + warped * shade[..., None] * dim * m
+
+    # canvas sides: the painting wraps round (mirror of its edge), darker than the front; the hidden ones end
+    # up under the front, so all four are drawn first
+    t = max(2, round(depth / w * fw))
+    tv = max(2, round(depth / h * fh))
+    sides = [
+        ((0, 0, fw, tv), [(0, 0), (fw, 0), (fw, tv), (0, tv)], [F[0], F[1], B[1], B[0]]),
+        ((fw - t, 0, fw, fh), [(t, 0), (t, fh), (0, fh), (0, 0)], [F[1], F[2], B[2], B[1]]),
+        ((0, fh - tv, fw, fh), [(fw, tv), (0, tv), (0, 0), (fw, 0)], [F[2], F[3], B[3], B[2]]),
+        ((0, 0, t, fh), [(0, fh), (0, 0), (t, 0), (t, fh)], [F[3], F[0], B[0], B[3]]),
+    ]
+    for box, sp, dp in sides:
+        paste(flat_img.crop(box), sp, dp, 0.55)
+    paste(flat_img, [(0, 0), (fw, 0), (fw, fh), (0, fh)], F, 1.0)
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def save_room_template(name: str, label: str, photo: Image.Image, meta: dict, source: str = "") -> "Template":
+    d = TEMPLATES / name
+    d.mkdir(parents=True, exist_ok=True)
+    photo.convert("RGB").save(d / "photo.png")
+    r1 = lambda p: [round(float(p[0]), 1), round(float(p[1]), 1)]  # noqa: E731
+    out = {"label": label, "kind": ROOM, "corners": [r1(p) for p in meta["corners"]],
+           "measure": {"p1": r1(meta["measure"]["p1"]), "p2": r1(meta["measure"]["p2"]),
+                       "inches": float(meta["measure"]["inches"])},
+           "hang": r1(meta["hang"]), "light": round(float(meta.get("light", ROOM_DEFAULTS["light"])), 3),
+           "brightness": (round(float(meta["brightness"]), 3) if meta.get("brightness") else None),
+           "depth": float(meta.get("depth") or ROOM_DEFAULTS["depth"])}
+    if source:
+        out["source"] = source
+    (d / "template.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return template(name)
+
+
+def room_meta(t: "Template") -> dict:
+    return json.loads((t.dir / "template.json").read_text(encoding="utf-8"))
+
+
 # --------------------------------------------------------------------------- making one
 
 def coeffs(dst, src):
@@ -487,11 +670,15 @@ def cover(art: Image.Image, w: int, h: int) -> Image.Image:
     return art.resize((rw, rh), Image.LANCZOS).crop((cx, cy, cx + w, cy + h))
 
 
-def make(art: Image.Image, tpl: Template | str | None = None) -> Image.Image:
-    """The painting on the sheet. `tpl`: a Template, a template name, or None for the default that fits."""
+def make(art: Image.Image, tpl: Template | str | None = None,
+         size_in: tuple[float, float] | None = None) -> Image.Image:
+    """The painting on the sheet. `tpl`: a Template, a template name, or None for the default that fits.
+    `size_in`: the painting's real size in inches (room templates; any order, see oriented())."""
     art = art.convert("RGB")
     t = tpl if isinstance(tpl, Template) else template(tpl) if tpl else default_for(art)
     meta = json.loads((t.dir / "template.json").read_text(encoding="utf-8"))
+    if t.kind == ROOM:
+        return render_room(art, Image.open(t.dir / "photo.png"), meta, oriented(size_in, art))
     return render(art, Image.open(t.dir / "photo.png"), Image.open(t.dir / "mask.png"),
                   Image.open(t.dir / "shade.png"), t.corners, t.rect, load_sides(t.dir, meta))
 
@@ -558,20 +745,31 @@ def _sd():
     return sd
 
 
-def poster_products() -> list[dict]:
-    """Every poster product (drafts too, newest first), with images (id, name, url) and `live` (published).
-    Needs STRAPI_WRITE_TOKEN."""
+def poster_products(all_paintings: bool = False) -> list[dict]:
+    """Every poster product (or with all_paintings, every original painting), drafts too, newest first, with
+    images (id, name, url), description and `live` (published). Needs STRAPI_WRITE_TOKEN."""
     sd = _sd()
     hdr = sd.headers()
-    params = {"filters[hasPoster][$eq]": "true", "pagination[limit]": 200, "status": "draft",
-              "sort[0]": "createdAt:desc", "fields[0]": "title", "fields[1]": "slug",
+    params = {"pagination[limit]": 200, "status": "draft",
+              "sort[0]": "createdAt:desc", "fields[0]": "title", "fields[1]": "slug", "fields[2]": "description",
               "populate[images][fields][0]": "name", "populate[images][fields][1]": "url"}
+    not_paintings: set[str] = set()
+    if all_paintings:   # the token can't filter by category, so books/merch/posters come from the public API
+        pubcat = requests.get(STRAPI + "/api/products", timeout=60, params={
+            "pagination[limit]": 200, "fields[0]": "slug", "populate[category][fields][0]": "slug"})
+        pubcat.raise_for_status()
+        not_paintings = {p["slug"] for p in pubcat.json()["data"]
+                         if (p.get("category") or {}).get("slug") in ("books", "merch", "posters")}
+    else:
+        params["filters[hasPoster][$eq]"] = "true"
     r = requests.get(sd.BASE + "/api/products", params=params, headers=hdr, timeout=60)
     r.raise_for_status()
     pub = requests.get(sd.BASE + "/api/products", headers=hdr, timeout=60, params={**params, "status": "published"})
     pub.raise_for_status()
     live = {p["documentId"] for p in pub.json()["data"]}
-    rows = r.json()["data"]
+    rows = [p for p in r.json()["data"] if p["slug"] not in not_paintings
+            and (not all_paintings or (painting_size(p)       # every painting's description gives its size
+                                       and not re.search(r"poster|towel|mug|shirt|trunks|^product-|^test-", p["slug"])))]
     for p in rows:
         p["live"] = p["documentId"] in live
         p["images"] = p.get("images") or []
@@ -594,7 +792,7 @@ def add_studio_photo(p: dict, t: Template, art: Image.Image | None = None, repla
     if not imgs:
         raise RuntimeError(f"{p['slug']} has no photos in Strapi yet; add the painting photo first.")
     if image is None:
-        image = make(art if art is not None else fetch(imgs[0]["url"]), t)
+        image = make(art if art is not None else fetch(imgs[0]["url"]), t, painting_size(p))
     keep = [imgs[0]] + [i for i in imgs[1:] if not made_by(i["name"], t)
                         and not (replace_printful and "poster" in i["name"].lower() and not template_of(i["name"]))]
     dropped = [i["name"] for i in imgs if i not in keep]
@@ -604,7 +802,8 @@ def add_studio_photo(p: dict, t: Template, art: Image.Image | None = None, repla
     up = requests.post(sd.BASE + "/api/upload", headers=hdr, timeout=180,
                        files={"files": (upload_name(p["slug"], t), buf.getvalue(), "image/jpeg")},
                        data={"fileInfo": json.dumps({"alternativeText":
-                             f"{name} poster print, held up in an art studio"})})
+                             f"{name}, hanging on a wall at its real size" if t.kind == ROOM
+                             else f"{name} poster print, held up in an art studio"})})
     if not up.ok:
         raise RuntimeError(f"Upload failed {up.status_code}: {up.text[:300]}")
     new = up.json()[0]

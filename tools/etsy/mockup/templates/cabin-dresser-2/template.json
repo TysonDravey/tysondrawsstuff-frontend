@@ -1,0 +1,41 @@
+{
+  "label": "Cabin dresser 2 (warm beige)",
+  "kind": "room",
+  "corners": [
+    [
+      135.0,
+      50.0
+    ],
+    [
+      1380.0,
+      50.0
+    ],
+    [
+      1380.0,
+      575.0
+    ],
+    [
+      135.0,
+      575.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1130.0,
+      592.0
+    ],
+    "p2": [
+      1130.0,
+      945.0
+    ],
+    "inches": 33.0
+  },
+  "hang": [
+    775.0,
+    500.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "b67410c9-image.png"
+}

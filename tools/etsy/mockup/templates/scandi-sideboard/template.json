@@ -1,0 +1,41 @@
+{
+  "label": "Scandi sideboard (white)",
+  "kind": "room",
+  "corners": [
+    [
+      165.0,
+      25.0
+    ],
+    [
+      1340.0,
+      25.0
+    ],
+    [
+      1340.0,
+      610.0
+    ],
+    [
+      165.0,
+      610.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      1172.0,
+      630.0
+    ],
+    "p2": [
+      1172.0,
+      920.0
+    ],
+    "inches": 30.0
+  },
+  "hang": [
+    800.0,
+    550.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "7c4f7ded-image.png"
+}

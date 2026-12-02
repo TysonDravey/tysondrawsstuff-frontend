@@ -1,0 +1,41 @@
+{
+  "label": "Abandoned seaside hotel",
+  "kind": "room",
+  "corners": [
+    [
+      380.0,
+      60.0
+    ],
+    [
+      1150.0,
+      60.0
+    ],
+    [
+      1150.0,
+      620.0
+    ],
+    [
+      380.0,
+      620.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      700.0,
+      645.0
+    ],
+    "p2": [
+      700.0,
+      905.0
+    ],
+    "inches": 31.0
+  },
+  "hang": [
+    700.0,
+    600.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "1d44f8b3-image.png"
+}

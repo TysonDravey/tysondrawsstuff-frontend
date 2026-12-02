@@ -152,6 +152,9 @@ class PosterTab(ttk.Frame):
         self.only_missing = tk.BooleanVar(value=True)
         ttk.Checkbutton(left, text="Only ones without a studio photo", variable=self.only_missing,
                         command=self.fill_list).pack(anchor="w")
+        self.all_paintings = tk.BooleanVar(value=False)
+        ttk.Checkbutton(left, text="All paintings (not only ones with posters)", variable=self.all_paintings,
+                        command=self.load_products).pack(anchor="w")
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self.fill_list())
         row = ttk.Frame(left)
@@ -208,16 +211,20 @@ class PosterTab(ttk.Frame):
 
     # ---- products
     def load_products(self):
-        self.say("Loading poster products from Strapi…")
+        self.say("Loading products from Strapi…")
+        everything = self.all_paintings.get()   # Tk values: read here
 
         def fetch():
             last = None
             for attempt in range(25):   # Strapi sleeps on Railway; the first request wakes it (can take ~2 min)
                 try:
-                    return pm.poster_products()
+                    return pm.poster_products(everything)
                 except requests.HTTPError as e:
-                    if e.response is not None and e.response.status_code in (401, 403):
+                    code = e.response.status_code if e.response is not None else 0
+                    if code in (401, 403):
                         raise RuntimeError("Strapi refused the token (STRAPI_WRITE_TOKEN in .env.railway).") from e
+                    if 400 <= code < 500:   # a bad request won't get better by waiting
+                        raise RuntimeError(f"Strapi said no ({code}): {e.response.text[:200]}") from e
                     last = e
                 except (requests.RequestException, ValueError) as e:
                     last = e
@@ -228,7 +235,7 @@ class PosterTab(ttk.Frame):
         def done(rows):
             self.products = rows
             self.fill_list()
-            self.say(f"{len(rows)} poster products")
+            self.say(f"{len(rows)} {'paintings' if everything else 'poster products'}")
 
         self.app.run(fetch, done, lambda e: (self.say("Couldn't load products"), self.app.show_error(e)))
 
@@ -255,6 +262,7 @@ class PosterTab(ttk.Frame):
         if p is self.p:
             return
         self.p, self.art, self.result = p, None, None
+        self.size = pm.painting_size(p)
         self.title_lbl.config(text=(p.get("title") or p["slug"]).replace(" - Original Art", ""))
         self.describe_product()
         self.preview.config(image="", text="Loading the painting…")
@@ -273,8 +281,10 @@ class PosterTab(ttk.Frame):
         p = self.p
         have = pm.studio_photos(p)
         names = [("original studio" if n == "legacy" else n) for n in have]
-        self.info.config(text=f"{len(p['images'])} photo(s) in Strapi."
-                         + (f"  Studio photos from: {', '.join(names)}." if names else "  No studio photo yet."))
+        size = pm.painting_size(p)
+        self.info.config(text=(f"{size[0]:g} × {size[1]:g}″.  " if size else "Size not in the description (rooms "
+                               "assume 16 × 20″).  ") + f"{len(p['images'])} photo(s) in Strapi."
+                         + (f"  Studio/room photos from: {', '.join(names)}." if names else "  No studio photo yet."))
 
     def set_art(self, im: Image.Image, source: str):
         self.art, self.art_source = im, source
@@ -317,7 +327,13 @@ class PosterTab(ttk.Frame):
             self._tk = thumb(im, PREVIEW)
             self.preview.config(image=self._tk, text="")
 
-        self.app.run(lambda: pm.make(art, t), done)
+        def fail(e, t=t, art=art):
+            if art is self.art and t is self.template():
+                self.preview.config(image="", text=str(e))
+                self._tk = None
+
+        size = getattr(self, "size", None)
+        self.app.run(lambda: pm.make(art, t, size), done, fail)
 
     # ---- actions
     def save_disk(self):
@@ -392,7 +408,10 @@ class PosterTab(ttk.Frame):
                 k = turn.get(shape, 0)
                 t = fits[k % len(fits)] if rotate else fits[0]
                 turn[shape] = k + 1
-                done.append(pm.add_studio_photo(p, t, art, printful))
+                try:
+                    done.append(pm.add_studio_photo(p, t, art, printful))
+                except pm.TooBig as e:
+                    done.append(f"{p['slug']}: skipped, {e}")
             return done
 
         def finish(lines):
@@ -424,6 +443,7 @@ class TemplatesTab(ttk.Frame):
         self.lb.pack(fill="both", expand=True)
         self.lb.bind("<<ListboxSelect>>", lambda e: self.show())
         ttk.Button(left, text="New template…", command=self.new).pack(fill="x", pady=(8, 2))
+        ttk.Button(left, text="New room template (true size)…", command=self.new_room).pack(fill="x", pady=2)
         self.edit_btn = ttk.Button(left, text="Move corners…", command=self.edit)
         self.edit_btn.pack(fill="x", pady=2)
         ttk.Button(left, text="Rename…", command=self.rename).pack(fill="x", pady=2)
@@ -475,7 +495,15 @@ class TemplatesTab(ttk.Frame):
             b.config(state="disabled" if t.legacy else "normal")
         photo = Image.open(t.dir / "photo.png").convert("RGB")
         d = ImageDraw.Draw(photo)
-        d.polygon([tuple(p) for p in t.corners], outline=(0, 255, 136), width=max(2, photo.width // 300))
+        lw = max(2, photo.width // 300)
+        d.polygon([tuple(p) for p in t.corners], outline=(0, 255, 136), width=lw)
+        if t.kind == pm.ROOM:
+            m = pm.room_meta(t)
+            d.line([tuple(m["measure"]["p1"]), tuple(m["measure"]["p2"])], fill=(63, 169, 255), width=lw)
+            hx, hy = m["hang"]
+            d.line([(hx - 40, hy), (hx + 40, hy)], fill=(255, 160, 32), width=lw)
+            fr = pm.room_frame(m)
+            self.head.config(text=f"{t.label}   (free wall {fr['W']:.0f} × {fr['H']:.0f}″)")
         self._blank = thumb(photo, (420, 560))
         self.blank.config(image=self._blank)
         self.sample.config(image="", text="…")
@@ -486,7 +514,28 @@ class TemplatesTab(ttk.Frame):
                 self._sample = thumb(im, (420, 560))
                 self.sample.config(image=self._sample, text="")
 
-        self.app.run(lambda: pm.make(art, t), done)
+        def fail(e, t=t):
+            if t is self.current():
+                self.sample.config(image="", text=str(e))
+
+        self.app.run(lambda: pm.make(art, t), done, fail)
+
+    def new_room(self):
+        f = filedialog.askopenfilename(title="Room photo with an empty wall", filetypes=PHOTO_TYPES)
+        if not f:
+            return
+        photo = pm.load_photo(f)
+        RoomEditor(self, self.app, photo, None, Path(f).stem.replace("_", " "),
+                   on_save=lambda label, meta: self._save_room(label, photo, meta, Path(f).name))
+
+    def _save_room(self, label: str, photo: Image.Image, meta: dict, source: str, name: str | None = None):
+        if not name:
+            base = pm.slugify(label)
+            name, n = base, 2
+            while (pm.TEMPLATES / name).exists():
+                name, n = f"{base}-{n}", n + 1
+        pm.save_room_template(name, label, photo, meta, source)
+        self.refresh(select=name)
 
     def new(self):
         f = filedialog.askopenfilename(title="Template photo: someone holding a blank sheet, or a room with a "
@@ -510,6 +559,11 @@ class TemplatesTab(ttk.Frame):
         if not t or t.legacy:
             return
         photo = Image.open(t.dir / "photo.png").convert("RGB")
+        if t.kind == pm.ROOM:
+            m = pm.room_meta(t)
+            RoomEditor(self, self.app, photo, m, t.label,
+                       on_save=lambda label, meta: self._save_room(label, photo, meta, m.get("source", ""), t.name))
+            return
         settings = pm.template_settings(t)
         src = settings.pop("source")
         CornerEditor(self, self.app, photo, t.corners, t.label, settings=settings,
@@ -755,6 +809,244 @@ class CornerEditor(tk.Toplevel):
             messagebox.showinfo("Template", "The sheet is too small; drag the dots onto its corners.", parent=self)
             return
         self.on_save(label, self.order(), self.options())
+        self.destroy()
+
+
+class RoomEditor(tk.Toplevel):
+    """A room with an empty wall, for true-size photos. Green dots: the free wall area (a real rectangle on
+    the wall). Blue line: something flush with the wall whose size you know (a door). Orange dot: where the
+    bottom centre of a painting sits (a little above the furniture). The preview hangs a painting at its real
+    size."""
+    VIEW = (820, 620)
+    LOUPE, ZOOM = 170, 4
+    COLORS = ["#00ff88"] * 4 + ["#3fa9ff"] * 2 + ["#ffa020"]
+    TEST_SIZES = ["The painting's own size", "8 × 10", "12 × 16", "16 × 20", "24 × 36", "30 × 40"]
+    PRESETS = ["80  (door height)", "32  (door width)", "36  (wide door)", "4.5  (light switch plate)"]
+
+    def __init__(self, master, app: App, photo: Image.Image, meta: dict | None, label: str, on_save,
+                 art_size: tuple[float, float] | None = None):
+        super().__init__(master)
+        self.app, self.photo, self.on_save, self.art_size = app, photo, on_save, art_size
+        self.title("Room template: free wall, a measurement, and where paintings hang")
+        W, H = photo.size
+        meta = meta or {"corners": [[W * .22, H * .05], [W * .75, H * .05], [W * .75, H * .6], [W * .22, H * .6]],
+                        "measure": {"p1": [W * .88, H * .15], "p2": [W * .88, H * .87], "inches": 80},
+                        "hang": [W * .48, H * .58], "light": pm.ROOM_DEFAULTS["light"], "brightness": None}
+        self.pts = [tuple(map(float, p)) for p in meta["corners"]] + \
+            [tuple(map(float, meta["measure"]["p1"])), tuple(map(float, meta["measure"]["p2"])),
+             tuple(map(float, meta["hang"]))]
+        self.inches = tk.StringVar(value=f"{float(meta['measure']['inches']):g}")
+        self.light = tk.DoubleVar(value=float(meta.get("light", pm.ROOM_DEFAULTS["light"])))
+        self.auto_bright = tk.BooleanVar(value=not meta.get("brightness"))
+        self.brightness = tk.DoubleVar(value=float(meta.get("brightness") or 0.8))
+        self.test = tk.StringVar(value=self.TEST_SIZES[0] if art_size else "16 × 20")
+        self.sel, self.drag, self.gen, self._job = 0, False, 0, None
+        self.art = app.last_art
+
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="Name").pack(side="left")
+        self.label = tk.StringVar(value=label)
+        ttk.Entry(top, textvariable=self.label, width=32).pack(side="left", padx=6)
+        ttk.Button(top, text="Save template", command=self.save).pack(side="right")
+        ttk.Button(top, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+        ttk.Label(self, text="Green: corners of the free wall area (where art may go).   Blue: a line along something "
+                             "flush with the wall whose size you know.   Orange: where a painting's bottom edge "
+                             "sits.   Tab: next dot · arrows: nudge (Shift ×10)", foreground="#555",
+                  wraplength=1150, justify="left").pack(anchor="w", padx=8)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.s = min(self.VIEW[0] / W, self.VIEW[1] / H)
+        self.small = ImageTk.PhotoImage(photo.resize((round(W * self.s), round(H * self.s))))
+        self.cv = tk.Canvas(body, width=self.small.width(), height=self.small.height(), bg="#222", highlightthickness=0)
+        self.cv.pack(side="left", padx=6, pady=6, anchor="n")
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", padx=6, pady=6)
+        ttk.Label(right, text="Magnifier").pack(anchor="w")
+        self.loupe = tk.Canvas(right, width=self.LOUPE, height=self.LOUPE, bg="#111", highlightthickness=0)
+        self.loupe.pack(anchor="w")
+        mf = ttk.LabelFrame(right, text="Measurement (blue line)", padding=6)
+        mf.pack(fill="x", pady=(8, 0))
+        row = ttk.Frame(mf)
+        row.pack(fill="x")
+        cb = ttk.Combobox(row, textvariable=self.inches, values=self.PRESETS, width=24)
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: (self.inches.set(self.inches.get().split()[0]), self.preview()))
+        cb.bind("<KeyRelease>", lambda e: self.preview_soon())
+        ttk.Label(row, text="inches").pack(side="left", padx=4)
+        self.scale_lbl = ttk.Label(mf, text="", foreground="#335")
+        self.scale_lbl.pack(anchor="w", pady=(4, 0))
+        lf = ttk.LabelFrame(right, text="Light", padding=6)
+        lf.pack(fill="x", pady=(8, 0))
+        row = ttk.Frame(lf)
+        row.pack(fill="x")
+        ttk.Label(row, text="Room light", width=11).pack(side="left")
+        ttk.Scale(row, from_=0, to=1, variable=self.light, command=lambda _v: self.preview_soon()
+                  ).pack(side="left", fill="x", expand=True)
+        row = ttk.Frame(lf)
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text="Auto brightness", variable=self.auto_bright, command=self.preview).pack(side="left")
+        ttk.Scale(row, from_=0.5, to=1.15, variable=self.brightness,
+                  command=lambda _v: (self.auto_bright.set(False), self.preview_soon())).pack(side="left", fill="x",
+                                                                                              expand=True)
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text="Preview size").pack(side="left")
+        ts = ttk.Combobox(row, textvariable=self.test, values=self.TEST_SIZES if art_size else self.TEST_SIZES[1:],
+                          state="readonly", width=22)
+        ts.pack(side="left", padx=6)
+        ts.bind("<<ComboboxSelected>>", lambda e: self.preview())
+        ttk.Button(row, text="Painting…", command=self.pick_art).pack(side="left")
+        self.prev = ttk.Label(right, text="…")
+        self.prev.pack(anchor="w", pady=(6, 0))
+        self.hint = ttk.Label(right, text="", foreground="#a33", wraplength=420, justify="left")
+        self.hint.pack(anchor="w")
+
+        self.cv.bind("<ButtonPress-1>", self.press)
+        self.cv.bind("<B1-Motion>", self.move)
+        self.cv.bind("<ButtonRelease-1>", self.release)
+        self.bind("<Tab>", lambda e: (self.select((self.sel + 1) % len(self.pts)), "break")[1])
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            self.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 1))
+            self.bind(f"<Shift-{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 10))
+        self.select(0)
+        self.preview()
+        self.transient(master.winfo_toplevel())
+        self.grab_set()
+        self.focus_set()
+
+    # ---- the template as it stands
+    def corners(self):
+        c = np.array(self.pts[:4])
+        mid = c.mean(0)
+        ring = [tuple(c[i]) for i in np.argsort(np.arctan2(c[:, 1] - mid[1], c[:, 0] - mid[0]))]
+        start = int(np.argmin([x + y for x, y in ring]))
+        return ring[start:] + ring[:start]
+
+    def meta(self) -> dict:
+        try:
+            inches = float(self.inches.get().split()[0])
+        except (ValueError, IndexError):
+            inches = 0.0
+        return {"corners": [list(p) for p in self.corners()],
+                "measure": {"p1": list(self.pts[4]), "p2": list(self.pts[5]), "inches": inches},
+                "hang": list(self.pts[6]), "light": round(self.light.get(), 3),
+                "brightness": None if self.auto_bright.get() else round(self.brightness.get(), 3)}
+
+    def test_size(self):
+        v = self.test.get()
+        if v == self.TEST_SIZES[0]:
+            return self.art_size
+        a, b = (float(x) for x in v.replace("×", "x").split("x"))
+        return a, b
+
+    # ---- drawing
+    def select(self, k):
+        self.sel = k
+        self.redraw()
+        self.draw_loupe()
+
+    def redraw(self):
+        cv, s = self.cv, self.s
+        cv.delete("all")
+        cv.create_image(0, 0, image=self.small, anchor="nw")
+        q = [(x * s, y * s) for x, y in self.pts[:4]]
+        cv.create_polygon(*sum(q, ()), outline="#00ff88", fill="", width=1)
+        (x1, y1), (x2, y2) = [(x * s, y * s) for x, y in self.pts[4:6]]
+        cv.create_line(x1, y1, x2, y2, fill="#3fa9ff", width=2)
+        hx, hy = self.pts[6][0] * s, self.pts[6][1] * s
+        cv.create_line(hx - 30, hy, hx + 30, hy, fill="#ffa020", width=2)
+        for k, (x, y) in enumerate(self.pts):
+            r = 7 if k == self.sel else 5
+            cv.create_oval(x * s - r, y * s - r, x * s + r, y * s + r,
+                           outline="#ff3b6b" if k == self.sel else self.COLORS[k], width=2)
+
+    def draw_loupe(self):
+        x, y = self.pts[self.sel]
+        half = self.LOUPE / self.ZOOM / 2 / self.s
+        crop = self.photo.crop((int(x - half), int(y - half), int(x + half), int(y + half))
+                               ).resize((self.LOUPE, self.LOUPE), Image.NEAREST)
+        self._loupe = ImageTk.PhotoImage(crop)
+        self.loupe.delete("all")
+        self.loupe.create_image(0, 0, image=self._loupe, anchor="nw")
+        c = self.LOUPE / 2
+        self.loupe.create_line(c, 0, c, self.LOUPE, fill="#ff3b6b")
+        self.loupe.create_line(0, c, self.LOUPE, c, fill="#ff3b6b")
+
+    def preview_soon(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(250, self.preview)
+
+    def preview(self):
+        self.gen += 1
+        gen, meta, photo, size = self.gen, self.meta(), self.photo, self.test_size()   # Tk values: read here
+        if meta["measure"]["inches"] <= 0:
+            self.hint.config(text="Type the measuring line's length in inches.")
+            return
+        art = self.art if self.art is not None else sample_art("portrait")
+
+        def work():
+            fr = pm.room_frame(meta)
+            try:
+                return fr, pm.render_room(art, photo, meta, pm.oriented(size, art)), ""
+            except pm.TooBig as e:
+                return fr, None, str(e)
+
+        def done(res):
+            fr, im, err = res
+            if gen != self.gen or not self.winfo_exists():
+                return
+            self.scale_lbl.config(text=f"Free wall: {fr['W']:.0f} × {fr['H']:.0f}″   ({fr['ppi']:.1f} px per inch)")
+            self.hint.config(text=err)
+            if im is not None:
+                self._prev = thumb(im, (440, 330))
+                self.prev.config(image=self._prev, text="")
+
+        self.app.run(work, done)
+
+    # ---- editing
+    def press(self, e):
+        k = min(range(len(self.pts)), key=lambda k: (self.pts[k][0] * self.s - e.x) ** 2 + (self.pts[k][1] * self.s - e.y) ** 2)
+        self.drag = True
+        self.select(k)
+        self.move(e)
+
+    def move(self, e):
+        if not self.drag:
+            return
+        self.pts[self.sel] = (min(max(e.x / self.s, 0), self.photo.width - 1),
+                              min(max(e.y / self.s, 0), self.photo.height - 1))
+        self.redraw()
+        self.draw_loupe()
+
+    def release(self, _e):
+        self.drag = False
+        self.preview()
+
+    def nudge(self, dx, dy, n):
+        x, y = self.pts[self.sel]
+        self.pts[self.sel] = (min(max(x + dx * n / self.s, 0), self.photo.width - 1),
+                              min(max(y + dy * n / self.s, 0), self.photo.height - 1))
+        self.redraw()
+        self.draw_loupe()
+        self.preview_soon()
+
+    def pick_art(self):
+        f = filedialog.askopenfilename(title="Painting to preview with", filetypes=PHOTO_TYPES, parent=self)
+        if f:
+            self.art = open_image(f)
+            self.preview()
+
+    def save(self):
+        label, meta = self.label.get().strip(), self.meta()
+        if not label:
+            messagebox.showinfo("Room template", "Give it a name first.", parent=self)
+            return
+        if meta["measure"]["inches"] <= 0:
+            messagebox.showinfo("Room template", "Type the measuring line's length in inches.", parent=self)
+            return
+        self.on_save(label, meta)
         self.destroy()
 
 

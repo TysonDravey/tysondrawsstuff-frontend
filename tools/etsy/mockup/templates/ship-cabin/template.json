@@ -1,0 +1,41 @@
+{
+  "label": "Ship captain's cabin",
+  "kind": "room",
+  "corners": [
+    [
+      265.0,
+      25.0
+    ],
+    [
+      1180.0,
+      25.0
+    ],
+    [
+      1180.0,
+      660.0
+    ],
+    [
+      265.0,
+      660.0
+    ]
+  ],
+  "measure": {
+    "p1": [
+      780.0,
+      85.0
+    ],
+    "p2": [
+      780.0,
+      530.0
+    ],
+    "inches": 40.0
+  },
+  "hang": [
+    770.0,
+    640.0
+  ],
+  "light": 0.5,
+  "brightness": null,
+  "depth": 1.5,
+  "source": "0b7397ee-image.png"
+}
