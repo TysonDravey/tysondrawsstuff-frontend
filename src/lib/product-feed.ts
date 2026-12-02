@@ -63,6 +63,7 @@ export async function buildProductFeed({ includeShowPieces = false } = {}): Prom
   const [products, globalSettings] = await Promise.all([fetchProducts(), fetchGlobal()]);
   const images = feedImages();
   const posterPrice = globalSettings.posterPrice;
+  const smallPrintPrice = globalSettings.smallPrintPrice;
   const items: string[] = [];
 
   for (const p of products as Product[]) {
@@ -101,6 +102,21 @@ export async function buildProductFeed({ includeShowPieces = false } = {}): Prom
         price: posterPrice,
         category: ARTWORK,
         productType: 'Poster print',
+      }));
+    }
+
+    // Its 8×10 print, on the pieces that have one. (Its own product type, so Etsy sync, which takes
+    // "Poster print" items, leaves it alone.)
+    if (p.hasSmallPrint && smallPrintPrice) {
+      items.push(item({
+        id: `${p.slug}-8x10`,
+        title: `${title}: 8×10 print by Tyson Draws Stuff`,
+        description: `8×10 print of ${title}, an original by Tyson Draws Stuff (Kirk Brillon). ${description}`,
+        link: `${link}#print`,
+        image,
+        price: smallPrintPrice,
+        category: ARTWORK,
+        productType: '8x10 print',
       }));
     }
   }

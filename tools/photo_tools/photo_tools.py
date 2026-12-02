@@ -1,0 +1,787 @@
+"""
+Photo Tools for Tyson Draws Stuff: studio poster photos, their templates, and framed-painting corners.
+
+    tools\\venv\\Scripts\\pythonw tools\\photo_tools\\photo_tools.py     (or the tray: Photo Tools)
+
+Poster Mockups  pick a poster product (new ones show up once they have the painting photo and Has Poster),
+                pick a template, check the preview, then Add to product (adds one more photo; only a photo
+                from the same template is ever replaced) or Save to disk (for Etsy/Instagram).
+Templates       New template: a photo of someone holding a blank white sheet, then drag four dots onto the
+                sheet's corners. Existing templates are never changed by adding one.
+Frame Corners   opens the corner picker (scripts/frames/corner_picker.py) for photos of framed paintings.
+
+The engine is tools/etsy/poster_mockup.py; this window only drives it.
+"""
+from __future__ import annotations
+
+import json
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import numpy as np
+import requests
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+FRONTEND = TOOLS.parent
+sys.path.insert(0, str(TOOLS / "etsy"))
+import poster_mockup as pm  # noqa: E402
+
+FRAMES = FRONTEND / "scripts" / "frames"
+CORNERS = FRAMES / "corners"
+LOG = HERE / "photo_tools.log"
+PYW = TOOLS / "venv" / "Scripts" / "pythonw.exe"
+NO_WINDOW = 0x08000000
+PREVIEW = (560, 600)
+PHOTO_TYPES = [("Images", "*.jpg *.jpeg *.png *.webp *.heic *.tif *.tiff"), ("All files", "*.*")]
+
+
+def log(msg: str) -> None:
+    try:
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg.rstrip() + "\n")
+    except OSError:
+        pass
+
+
+def thumb(im: Image.Image, box: tuple[int, int]) -> ImageTk.PhotoImage:
+    im = im.copy()
+    im.thumbnail(box, Image.LANCZOS)
+    return ImageTk.PhotoImage(im)
+
+
+def open_image(path: str) -> Image.Image:
+    """A painting image the right way up (phone EXIF rotation), RGB."""
+    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+def sample_art(shape: str = "portrait") -> Image.Image:
+    """A stand-in painting for template previews when no product is loaded."""
+    w, h = (800, 1100) if shape == "portrait" else (1100, 800)
+    y, x = np.mgrid[0:h, 0:w]
+    a = np.stack([120 + 100 * np.sin(x / 90.0), 90 + 80 * np.cos(y / 70.0), 160 + 60 * np.sin((x + y) / 120.0)], -1)
+    im = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(im)
+    d.rectangle((20, 20, w - 21, h - 21), outline=(255, 255, 255), width=8)
+    d.text((w // 2 - 30, h // 2), "SAMPLE", fill=(255, 255, 255))
+    return im
+
+
+# =========================================================================== app shell
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("TDS Photo Tools")
+        self.geometry("1180x800")
+        self.minsize(980, 680)
+        self._q: queue.Queue = queue.Queue()
+        self.last_art: Image.Image | None = None   # the painting last loaded on the Poster tab (for template previews)
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=6, pady=6)
+        self.posters = PosterTab(nb, self)
+        self.templates = TemplatesTab(nb, self)
+        self.frames = FramesTab(nb, self)
+        nb.add(self.posters, text="  Poster Mockups  ")
+        nb.add(self.templates, text="  Templates  ")
+        nb.add(self.frames, text="  Frame Corners  ")
+        nb.bind("<<NotebookTabChanged>>", lambda e: self.templates.refresh() if nb.index("current") == 1 else None)
+        self.after(100, self._poll)
+        self.posters.load_products()
+
+    def report_callback_exception(self, exc, val, tb):  # pythonw has no console: show it
+        log("".join(traceback.format_exception(exc, val, tb)))
+        messagebox.showerror("Something went wrong", f"{val}\n\n(details in {LOG.name})")
+
+    def run(self, fn, done=None, fail=None):
+        """Run fn() on a worker thread; done(result) / fail(exc) then run on the Tk thread."""
+        def work():
+            try:
+                self._q.put((done, fn()))
+            except Exception as e:  # noqa: BLE001
+                log(f"{fn}: " + traceback.format_exc())
+                self._q.put((fail or self.show_error, e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def call(self, fn, *args):
+        """From a worker thread: run fn(*args) on the Tk thread."""
+        self._q.put((lambda _r: fn(*args), None))
+
+    def _poll(self):
+        try:
+            while True:
+                cb, val = self._q.get_nowait()
+                if cb:
+                    try:
+                        cb(val)
+                    except Exception:  # noqa: BLE001
+                        self.report_callback_exception(*sys.exc_info())
+        except queue.Empty:
+            pass
+        self.after(80, self._poll)
+
+    def show_error(self, e: Exception):
+        messagebox.showerror("Photo Tools", str(e) or type(e).__name__)
+
+
+# =========================================================================== Poster Mockups
+
+class PosterTab(ttk.Frame):
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=8)
+        self.app = app
+        self.products: list[dict] = []
+        self.shown: list[dict] = []
+        self.p: dict | None = None
+        self.art: Image.Image | None = None
+        self.art_source = ""
+        self.result: Image.Image | None = None
+        self.tpl_choices: list[pm.Template] = []
+        self.busy = False
+
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y")
+        self.only_missing = tk.BooleanVar(value=True)
+        ttk.Checkbutton(left, text="Only ones without a studio photo", variable=self.only_missing,
+                        command=self.fill_list).pack(anchor="w")
+        self.search = tk.StringVar()
+        self.search.trace_add("write", lambda *_: self.fill_list())
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Find").pack(side="left")
+        ttk.Entry(row, textvariable=self.search).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row, text="↻", width=3, command=self.load_products).pack(side="left")
+        lf = ttk.Frame(left)
+        lf.pack(fill="both", expand=True)
+        self.lb = tk.Listbox(lf, width=40, activestyle="none", exportselection=False)
+        sb = ttk.Scrollbar(lf, command=self.lb.yview)
+        self.lb.config(yscrollcommand=sb.set)
+        self.lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.lb.bind("<<ListboxSelect>>", self.on_pick)
+        ttk.Label(left, text="★ = has a studio photo   (draft) = not on the site yet", foreground="#666").pack(anchor="w")
+        bf = ttk.LabelFrame(left, text="Batch", padding=6)
+        bf.pack(fill="x", pady=(8, 0))
+        self.rotate = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bf, text="Take turns through the templates", variable=self.rotate).pack(anchor="w")
+        self.batch_btn = ttk.Button(bf, text="Add to every product without one…", command=self.batch)
+        self.batch_btn.pack(fill="x", pady=(4, 0))
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        self.title_lbl = ttk.Label(right, text="Pick a product on the left", font=("Segoe UI", 13, "bold"))
+        self.title_lbl.pack(anchor="w")
+        self.info = ttk.Label(right, text="", foreground="#555", wraplength=560, justify="left")
+        self.info.pack(anchor="w", pady=(0, 6))
+        ctl = ttk.Frame(right)
+        ctl.pack(fill="x")
+        ttk.Label(ctl, text="Template").pack(side="left")
+        self.tpl = ttk.Combobox(ctl, state="readonly", width=38)
+        self.tpl.pack(side="left", padx=6)
+        self.tpl.bind("<<ComboboxSelected>>", lambda e: self.render())
+        ttk.Button(ctl, text="Use a different painting image…", command=self.pick_art).pack(side="left", padx=6)
+        self.src_lbl = ttk.Label(right, text="", foreground="#777")
+        self.src_lbl.pack(anchor="w", pady=(2, 0))
+        self.preview = ttk.Label(right, anchor="center")
+        self.preview.pack(fill="both", expand=True, pady=6)
+        act = ttk.Frame(right)
+        act.pack(fill="x")
+        self.replace_printful = tk.BooleanVar(value=False)
+        ttk.Checkbutton(act, text="Also remove the old Printful poster photo", variable=self.replace_printful
+                        ).pack(side="left")
+        self.add_btn = ttk.Button(act, text="Add to product", command=self.add)
+        self.add_btn.pack(side="right")
+        ttk.Button(act, text="Save to disk…", command=self.save_disk).pack(side="right", padx=6)
+        self.status = ttk.Label(right, text="", foreground="#335")
+        self.status.pack(anchor="e", pady=(4, 0))
+
+    def say(self, text: str):
+        self.status.config(text=text)
+
+    # ---- products
+    def load_products(self):
+        self.say("Loading poster products from Strapi…")
+
+        def fetch():
+            last = None
+            for attempt in range(25):   # Strapi sleeps on Railway; the first request wakes it (can take ~2 min)
+                try:
+                    return pm.poster_products()
+                except requests.HTTPError as e:
+                    if e.response is not None and e.response.status_code in (401, 403):
+                        raise RuntimeError("Strapi refused the token (STRAPI_WRITE_TOKEN in .env.railway).") from e
+                    last = e
+                except (requests.RequestException, ValueError) as e:
+                    last = e
+                self.app.call(self.say, f"Waking Strapi… ({attempt + 1})")
+                time.sleep(10)
+            raise RuntimeError(f"Couldn't reach Strapi: {last}")
+
+        def done(rows):
+            self.products = rows
+            self.fill_list()
+            self.say(f"{len(rows)} poster products")
+
+        self.app.run(fetch, done, lambda e: (self.say("Couldn't load products"), self.app.show_error(e)))
+
+    def fill_list(self):
+        q = self.search.get().strip().lower()
+        self.shown = [p for p in self.products
+                      if (not self.only_missing.get() or not pm.studio_photos(p))
+                      and (not q or q in (p.get("title") or "").lower() or q in p["slug"])]
+        self.lb.delete(0, "end")
+        for p in self.shown:
+            mark = "★ " if pm.studio_photos(p) else "   "
+            draft = "" if p.get("live") else "  (draft)"
+            self.lb.insert("end", f"{mark}{(p.get('title') or p['slug']).replace(' - Original Art', '')}{draft}")
+        if self.p in self.shown:
+            i = self.shown.index(self.p)
+            self.lb.selection_set(i)
+            self.lb.see(i)
+
+    def on_pick(self, _e=None):
+        sel = self.lb.curselection()
+        if not sel:
+            return
+        p = self.shown[sel[0]]
+        if p is self.p:
+            return
+        self.p, self.art, self.result = p, None, None
+        self.title_lbl.config(text=(p.get("title") or p["slug"]).replace(" - Original Art", ""))
+        self.describe_product()
+        self.preview.config(image="", text="Loading the painting…")
+        if not p["images"]:
+            self.preview.config(text="This product has no photos in Strapi yet.\nAdd the painting photo first.")
+            return
+
+        def got(im, p=p):
+            if p is not self.p:
+                return
+            self.set_art(im, "the product's first photo in Strapi")
+
+        self.app.run(lambda: pm.fetch(p["images"][0]["url"]).convert("RGB"), got)
+
+    def describe_product(self):
+        p = self.p
+        have = pm.studio_photos(p)
+        names = [("original studio" if n == "legacy" else n) for n in have]
+        self.info.config(text=f"{len(p['images'])} photo(s) in Strapi."
+                         + (f"  Studio photos from: {', '.join(names)}." if names else "  No studio photo yet."))
+
+    def set_art(self, im: Image.Image, source: str):
+        self.art, self.art_source = im, source
+        self.app.last_art = im
+        fits = pm.fitting(im)
+        others = [t for t in pm.templates() if t not in fits]
+        self.tpl_choices = fits + others
+        labels = [f"{t.label}  [{t.name}]" for t in fits] + [f"{t.label}  [{t.name}]  (other shape)" for t in others]
+        self.tpl.config(values=labels)
+        have = set(pm.studio_photos(self.p)) if self.p else set()
+        # default: the first fitting template this product doesn't have a photo from yet
+        pick = next((i for i, t in enumerate(fits) if t.name not in have and not (t.legacy and "legacy" in have)), 0)
+        self.tpl.current(pick)
+        self.src_lbl.config(text=f"Painting: {source} ({im.width}×{im.height})")
+        self.render()
+
+    def pick_art(self):
+        if not self.p:
+            messagebox.showinfo("Photo Tools", "Pick a product first.")
+            return
+        f = filedialog.askopenfilename(title="Painting image", filetypes=PHOTO_TYPES)
+        if f:
+            self.set_art(open_image(f), Path(f).name)
+
+    def template(self) -> pm.Template | None:
+        i = self.tpl.current()
+        return self.tpl_choices[i] if 0 <= i < len(self.tpl_choices) else None
+
+    def render(self):
+        t, art = self.template(), self.art
+        if not (t and art):
+            return
+        self.result = None
+        self.preview.config(text="Making the preview…")
+
+        def done(im, t=t, art=art):
+            if art is not self.art or t is not self.template():
+                return
+            self.result = im
+            self._tk = thumb(im, PREVIEW)
+            self.preview.config(image=self._tk, text="")
+
+        self.app.run(lambda: pm.make(art, t), done)
+
+    # ---- actions
+    def save_disk(self):
+        if not self.result:
+            return
+        t = self.template()
+        f = filedialog.asksaveasfilename(title="Save studio photo", defaultextension=".jpg",
+                                         initialdir=str(pm.OUT) if pm.OUT.exists() else None,
+                                         initialfile=pm.upload_name(self.p["slug"], t),
+                                         filetypes=[("JPEG", "*.jpg")])
+        if f:
+            self.result.convert("RGB").save(f, "JPEG", quality=90)
+            self.say(f"Saved {Path(f).name}")
+
+    def add(self):
+        if not (self.p and self.result) or self.busy:
+            return
+        p, t, im = self.p, self.template(), self.result
+        same = [i["name"] for i in p["images"][1:] if pm.made_by(i["name"], t)]
+        msg = f"Add this photo to “{self.title_lbl.cget('text')}” in Strapi?"
+        if same:
+            msg += f"\n\nIt replaces the photo already made with this template:\n{', '.join(same)}"
+        if self.replace_printful.get():
+            msg += "\n\nThe old Printful poster photo is removed from the product too."
+        if not p.get("live"):
+            msg += "\n\n(The product is a draft; it stays a draft.)"
+        if not messagebox.askyesno("Add to product", msg):
+            return
+        self.busy = True
+        self.add_btn.config(state="disabled")
+        self.say("Uploading…")
+
+        def done(text):
+            self.busy = False
+            self.add_btn.config(state="normal")
+            self.say(text + ". The site shows it after the next Deploy Preview / Publish Live.")
+            self.describe_product()
+            self.fill_list()
+
+        def fail(e):
+            self.busy = False
+            self.add_btn.config(state="normal")
+            self.say("Upload failed")
+            self.app.show_error(e)
+
+        printful = self.replace_printful.get()   # Tk variables can only be read on this thread
+        self.app.run(lambda: pm.add_studio_photo(p, t, image=im, replace_printful=printful), done, fail)
+
+    def batch(self):
+        if self.busy:
+            return
+        todo = [p for p in self.products if p["images"] and not pm.studio_photos(p)]
+        if not todo:
+            messagebox.showinfo("Batch", "Every poster product already has a studio photo.")
+            return
+        how = "taking turns through the templates that fit" if self.rotate.get() else "with the default template"
+        if not messagebox.askyesno("Batch", f"Add a studio photo to {len(todo)} product(s), {how}?\n\n"
+                                            + "\n".join((p.get('title') or p['slug']) for p in todo[:15])
+                                            + ("\n…" if len(todo) > 15 else "")):
+            return
+        self.busy = True
+        self.batch_btn.config(state="disabled")
+        rotate, printful = self.rotate.get(), self.replace_printful.get()
+
+        def work():
+            turn, done = {}, []
+            for n, p in enumerate(todo, 1):
+                self.app.call(self.say, f"[{n}/{len(todo)}] {p['slug']}…")
+                art = pm.fetch(p["images"][0]["url"]).convert("RGB")
+                fits = pm.fitting(art)
+                shape = pm.shape_of(art.width, art.height)
+                k = turn.get(shape, 0)
+                t = fits[k % len(fits)] if rotate else fits[0]
+                turn[shape] = k + 1
+                done.append(pm.add_studio_photo(p, t, art, printful))
+            return done
+
+        def finish(lines):
+            self.busy = False
+            self.batch_btn.config(state="normal")
+            self.fill_list()
+            self.say(f"Added {len(lines)} studio photo(s)")
+            messagebox.showinfo("Batch done", "\n".join(lines[:30]))
+
+        def fail(e):
+            self.busy = False
+            self.batch_btn.config(state="normal")
+            self.fill_list()
+            self.app.show_error(e)
+
+        self.app.run(work, finish, fail)
+
+
+# =========================================================================== Templates
+
+class TemplatesTab(ttk.Frame):
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=8)
+        self.app = app
+        self.items: list[pm.Template] = []
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y")
+        self.lb = tk.Listbox(left, width=44, activestyle="none", exportselection=False)
+        self.lb.pack(fill="both", expand=True)
+        self.lb.bind("<<ListboxSelect>>", lambda e: self.show())
+        ttk.Button(left, text="New template…", command=self.new).pack(fill="x", pady=(8, 2))
+        self.edit_btn = ttk.Button(left, text="Move corners…", command=self.edit)
+        self.edit_btn.pack(fill="x", pady=2)
+        ttk.Button(left, text="Rename…", command=self.rename).pack(fill="x", pady=2)
+        self.del_btn = ttk.Button(left, text="Delete", command=self.delete)
+        self.del_btn.pack(fill="x", pady=2)
+        ttk.Label(left, text="Tips for a good template photo:\n• a plain white sheet, held flat\n"
+                             "  (taped to card helps)\n• soft, even light, no glare on it\n"
+                             "• fingers on the edges only\n• the whole sheet in the photo\n"
+                             "\nThe two original studio templates\nare protected (51 products use them).",
+                  foreground="#555", justify="left").pack(anchor="w", pady=(12, 0))
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        self.head = ttk.Label(right, text="", font=("Segoe UI", 13, "bold"))
+        self.head.pack(anchor="w")
+        row = ttk.Frame(right)
+        row.pack(fill="both", expand=True, pady=6)
+        self.blank = ttk.Label(row)
+        self.blank.pack(side="left", padx=(0, 10))
+        self.sample = ttk.Label(row)
+        self.sample.pack(side="left")
+        ttk.Label(right, text="Left: the template photo and its sheet. Right: a sample painting on it "
+                              "(the painting last opened on the Poster tab, if any).", foreground="#777"
+                  ).pack(anchor="w")
+
+    def refresh(self, select: str | None = None):
+        cur = select or (self.items[self.lb.curselection()[0]].name if self.lb.curselection() else None)
+        self.items = pm.templates()
+        self.lb.delete(0, "end")
+        for t in self.items:
+            self.lb.insert("end", f"{t.label}   ·  {t.orientation}  ·  {t.name}")
+        names = [t.name for t in self.items]
+        i = names.index(cur) if cur in names else 0
+        if self.items:
+            self.lb.selection_clear(0, "end")
+            self.lb.selection_set(i)
+            self.lb.see(i)
+            self.show()
+
+    def current(self) -> pm.Template | None:
+        sel = self.lb.curselection()
+        return self.items[sel[0]] if sel else None
+
+    def show(self):
+        t = self.current()
+        if not t:
+            return
+        self.head.config(text=t.label)
+        for b in (self.edit_btn, self.del_btn):
+            b.config(state="disabled" if t.legacy else "normal")
+        photo = Image.open(t.dir / "photo.png").convert("RGB")
+        d = ImageDraw.Draw(photo)
+        d.polygon([tuple(p) for p in t.corners], outline=(0, 255, 136), width=max(2, photo.width // 300))
+        self._blank = thumb(photo, (420, 560))
+        self.blank.config(image=self._blank)
+        self.sample.config(image="", text="…")
+        art = self.app.last_art if self.app.last_art is not None else sample_art(t.orientation)
+
+        def done(im, t=t):
+            if t is self.current():
+                self._sample = thumb(im, (420, 560))
+                self.sample.config(image=self._sample, text="")
+
+        self.app.run(lambda: pm.make(art, t), done)
+
+    def new(self):
+        f = filedialog.askopenfilename(title="Photo of someone holding a blank white sheet", filetypes=PHOTO_TYPES)
+        if not f:
+            return
+        photo = pm.load_photo(f)
+        CornerEditor(self, self.app, photo, pm.suggest_corners(photo), Path(f).stem.replace("_", " "),
+                     on_save=lambda label, corners: self._save_new(label, photo, corners, Path(f).name))
+
+    def _save_new(self, label: str, photo: Image.Image, corners: list, source: str):
+        base = pm.slugify(label)
+        name, n = base, 2
+        while (pm.TEMPLATES / name).exists():
+            name, n = f"{base}-{n}", n + 1
+        pm.save_template(name, label, photo, corners, source)
+        self.refresh(select=name)
+
+    def edit(self):
+        t = self.current()
+        if not t or t.legacy:
+            return
+        photo = Image.open(t.dir / "photo.png").convert("RGB")
+        src = json.loads((t.dir / "template.json").read_text(encoding="utf-8")).get("source", "")
+        CornerEditor(self, self.app, photo, t.corners, t.label,
+                     on_save=lambda label, corners: (pm.save_template(t.name, label, photo, corners, src),
+                                                     self.refresh(select=t.name)))
+
+    def rename(self):
+        t = self.current()
+        if not t:
+            return
+        label = simpledialog.askstring("Rename", "Label shown in the template list:", initialvalue=t.label, parent=self)
+        if label and label.strip():
+            f = t.dir / "template.json"
+            meta = json.loads(f.read_text(encoding="utf-8"))
+            meta["label"] = label.strip()
+            f.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            self.refresh(select=t.name)
+
+    def delete(self):
+        t = self.current()
+        if not t or t.legacy:
+            return
+        if messagebox.askyesno("Delete template", f"Delete the template “{t.label}”?\n\nStudio photos already "
+                                                  "added to products stay as they are."):
+            pm.delete_template(t.name)
+            self.refresh()
+
+
+class CornerEditor(tk.Toplevel):
+    """Drag four dots onto the sheet's corners; the right side previews a painting on it."""
+    VIEW = (760, 700)
+    LOUPE, ZOOM = 170, 4
+
+    def __init__(self, master, app: App, photo: Image.Image, corners: list, label: str, on_save):
+        super().__init__(master)
+        self.app, self.photo, self.on_save = app, photo, on_save
+        self.title("Template: put the dots on the sheet's corners")
+        self.pts = [tuple(map(float, p)) for p in corners]
+        self.sel, self.drag, self.gen = 0, False, 0
+        self.art = app.last_art
+
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="Name").pack(side="left")
+        self.label = tk.StringVar(value=label)
+        ttk.Entry(top, textvariable=self.label, width=32).pack(side="left", padx=6)
+        ttk.Button(top, text="Save template", command=self.save).pack(side="right")
+        ttk.Button(top, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+        ttk.Button(top, text="Find the sheet again", command=self.auto).pack(side="right", padx=6)
+        ttk.Label(self, text="Drag each dot onto a corner of the sheet (the paper's edge, not the fingers).  "
+                             "Tab: next dot · arrows: nudge (Shift ×10)", foreground="#555").pack(anchor="w", padx=8)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.s = min(self.VIEW[0] / photo.width, self.VIEW[1] / photo.height)
+        self.small = ImageTk.PhotoImage(photo.resize((round(photo.width * self.s), round(photo.height * self.s))))
+        self.cv = tk.Canvas(body, width=self.small.width(), height=self.small.height(), bg="#222",
+                            highlightthickness=0)
+        self.cv.pack(side="left", padx=6, pady=6)
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", padx=6, pady=6)
+        ttk.Label(right, text="Magnifier").pack(anchor="w")
+        self.loupe = tk.Canvas(right, width=self.LOUPE, height=self.LOUPE, bg="#111", highlightthickness=0)
+        self.loupe.pack(anchor="w")
+        ttk.Label(right, text="Preview (check the fingers are on top)").pack(anchor="w", pady=(10, 0))
+        self.prev = ttk.Label(right, text="…")
+        self.prev.pack(anchor="w")
+        row = ttk.Frame(right)
+        row.pack(anchor="w", pady=4)
+        ttk.Button(row, text="Try a different painting…", command=self.pick_art).pack(side="left")
+
+        self.cv.bind("<ButtonPress-1>", self.press)
+        self.cv.bind("<B1-Motion>", self.move)
+        self.cv.bind("<ButtonRelease-1>", self.release)
+        self.bind("<Tab>", lambda e: (self.select((self.sel + 1) % 4), "break")[1])
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            self.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 1))
+            self.bind(f"<Shift-{key}>", lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 10))
+        self.select(0)
+        self.preview()
+        self.transient(master.winfo_toplevel())
+        self.grab_set()
+        self.focus_set()
+
+    def order(self):
+        """Keep the dots as TL, TR, BR, BL whatever order they were dragged into."""
+        c = np.array(self.pts)
+        mid = c.mean(0)
+        ang = np.arctan2(c[:, 1] - mid[1], c[:, 0] - mid[0])
+        ring = [tuple(c[i]) for i in np.argsort(ang)]        # clockwise on screen, starting near the left
+        start = int(np.argmin([x + y for x, y in ring]))      # top-left = smallest x+y
+        return ring[start:] + ring[:start]
+
+    # ---- drawing
+    def select(self, k):
+        self.sel = k
+        self.redraw()
+        self.draw_loupe()
+
+    def redraw(self):
+        cv, s = self.cv, self.s
+        cv.delete("all")
+        cv.create_image(0, 0, image=self.small, anchor="nw")
+        p = [(x * s, y * s) for x, y in self.pts]
+        cv.create_polygon(*sum(p, ()), outline="#00ff88", fill="", width=1)
+        for k, (x, y) in enumerate(p):
+            r = 7 if k == self.sel else 5
+            cv.create_oval(x - r, y - r, x + r, y + r, outline="#ff3b6b" if k == self.sel else "#00ff88", width=2)
+
+    def draw_loupe(self):
+        x, y = self.pts[self.sel]
+        half = self.LOUPE / self.ZOOM / 2 / self.s  # photo pixels around the dot
+        box = (int(x - half), int(y - half), int(x + half), int(y + half))
+        crop = self.photo.crop(box).resize((self.LOUPE, self.LOUPE), Image.NEAREST)
+        self._loupe = ImageTk.PhotoImage(crop)
+        self.loupe.delete("all")
+        self.loupe.create_image(0, 0, image=self._loupe, anchor="nw")
+        c = self.LOUPE / 2
+        self.loupe.create_line(c, 0, c, self.LOUPE, fill="#ff3b6b")
+        self.loupe.create_line(0, c, self.LOUPE, c, fill="#ff3b6b")
+
+    def preview(self):
+        self.gen += 1
+        gen, pts, photo = self.gen, self.order(), self.photo
+        w, h = pm.quad_size(pts)
+        art = self.art if self.art is not None else sample_art(pm.shape_of(w, h))
+
+        def work():
+            mask, shade = pm.analyse(photo, pts)
+            return pm.render(art, photo, mask, shade, pts)
+
+        def done(im):
+            if gen == self.gen and self.winfo_exists():
+                self._prev = thumb(im, (380, 520))
+                self.prev.config(image=self._prev, text="")
+
+        self.app.run(work, done)
+
+    # ---- editing
+    def press(self, e):
+        p = [(x * self.s, y * self.s) for x, y in self.pts]
+        k = min(range(4), key=lambda k: (p[k][0] - e.x) ** 2 + (p[k][1] - e.y) ** 2)
+        self.drag = True
+        self.select(k)
+        self.move(e)
+
+    def move(self, e):
+        if not self.drag:
+            return
+        x = min(max(e.x / self.s, 0), self.photo.width - 1)
+        y = min(max(e.y / self.s, 0), self.photo.height - 1)
+        self.pts[self.sel] = (x, y)
+        self.redraw()
+        self.draw_loupe()
+
+    def release(self, _e):
+        self.drag = False
+        self.preview()
+
+    def nudge(self, dx, dy, n):
+        x, y = self.pts[self.sel]
+        self.pts[self.sel] = (min(max(x + dx * n / self.s, 0), self.photo.width - 1),
+                              min(max(y + dy * n / self.s, 0), self.photo.height - 1))
+        self.redraw()
+        self.draw_loupe()
+        if self._nudge_job:
+            self.after_cancel(self._nudge_job)
+        self._nudge_job = self.after(300, self.preview)
+
+    _nudge_job = None
+
+    def auto(self):
+        self.pts = [tuple(map(float, p)) for p in pm.suggest_corners(self.photo)]
+        self.select(0)
+        self.preview()
+
+    def pick_art(self):
+        f = filedialog.askopenfilename(title="Painting to preview with", filetypes=PHOTO_TYPES, parent=self)
+        if f:
+            self.art = open_image(f)
+            self.preview()
+
+    def save(self):
+        label = self.label.get().strip()
+        if not label:
+            messagebox.showinfo("Template", "Give it a name first.", parent=self)
+            return
+        w, h = pm.quad_size(self.order())
+        if w < 40 or h < 40:
+            messagebox.showinfo("Template", "The sheet is too small; drag the dots onto its corners.", parent=self)
+            return
+        self.on_save(label, self.order())
+        self.destroy()
+
+
+# =========================================================================== Frame Corners
+
+class FramesTab(ttk.Frame):
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=12)
+        self.app = app
+        self.photos: list[str] = []
+        ttk.Label(self, text="Straighten photos of framed paintings: drag the corner dots onto the frame's "
+                             "outer corners. Several photos (a triptych) hang side by side.",
+                  foreground="#444", wraplength=900, justify="left").pack(anchor="w")
+        new = ttk.LabelFrame(self, text="New", padding=8)
+        new.pack(fill="x", pady=10)
+        row = ttk.Frame(new)
+        row.pack(fill="x")
+        ttk.Label(row, text="Name").pack(side="left")
+        self.name = tk.StringVar()
+        ttk.Entry(row, textvariable=self.name, width=36).pack(side="left", padx=6)
+        ttk.Label(row, text="e.g. station_beach_framed_01: the product needs a photo whose file name starts "
+                            "with this", foreground="#777").pack(side="left")
+        row = ttk.Frame(new)
+        row.pack(fill="x", pady=6)
+        ttk.Button(row, text="Pick photos…", command=self.pick).pack(side="left")
+        self.chosen = ttk.Label(row, text="none yet", foreground="#555")
+        self.chosen.pack(side="left", padx=8)
+        ttk.Button(new, text="Open the corner picker", command=self.open_new).pack(anchor="w")
+
+        old = ttk.LabelFrame(self, text="Saved", padding=8)
+        old.pack(fill="both", expand=True)
+        self.lb = tk.Listbox(old, height=10, activestyle="none")
+        self.lb.pack(fill="both", expand=True)
+        self.lb.bind("<Double-1>", lambda e: self.reopen())
+        row = ttk.Frame(old)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="Reopen", command=self.reopen).pack(side="left")
+        ttk.Button(row, text="↻", width=3, command=self.refresh).pack(side="left", padx=6)
+        ttk.Label(self, text="Saving writes public/framed/NAME.webp and updates src/lib/images.ts: commit those, "
+                             "push to develop, then Deploy Preview.", foreground="#777").pack(anchor="w", pady=(8, 0))
+        self.refresh()
+
+    def refresh(self):
+        self.saved = sorted(p.stem for p in CORNERS.glob("*.json")) if CORNERS.exists() else []
+        self.lb.delete(0, "end")
+        for n in self.saved:
+            try:
+                k = len(json.loads((CORNERS / f"{n}.json").read_text(encoding="utf-8")).get("photos", []))
+            except (OSError, ValueError):
+                k = "?"
+            self.lb.insert("end", f"{n}    ({k} photo{'s' if k != 1 else ''})")
+
+    def pick(self):
+        fs = filedialog.askopenfilenames(title="Photos of the framed painting(s), left to right",
+                                         filetypes=PHOTO_TYPES)
+        if fs:
+            self.photos = [str(Path(f).resolve()) for f in fs]
+            self.chosen.config(text=", ".join(Path(f).name for f in self.photos))
+
+    def launch(self, args: list[str]):
+        exe = str(PYW if PYW.exists() else sys.executable)
+        subprocess.Popen([exe, str(FRAMES / "corner_picker.py"), *args], cwd=str(FRONTEND), creationflags=NO_WINDOW)
+        self.after(3000, self.refresh)
+
+    def open_new(self):
+        name = self.name.get().strip()
+        if not name or not self.photos:
+            messagebox.showinfo("Frame Corners", "Give it a name and pick the photo(s) first.")
+            return
+        if not all(c.isalnum() or c in "_-" for c in name):
+            messagebox.showinfo("Frame Corners", "Use letters, numbers, _ and - only in the name.")
+            return
+        self.launch([name, *self.photos])
+
+    def reopen(self):
+        sel = self.lb.curselection()
+        if sel:
+            self.launch([self.saved[sel[0]]])
+
+
+def main():
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    main()

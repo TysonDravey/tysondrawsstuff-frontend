@@ -29,8 +29,8 @@ export default async function CancelPage({ searchParams }: CancelPageProps) {
   ]);
   const image = product ? getProductImages(product.slug)[0] : undefined;
   const title = product ? displayTitle(product.title) : null;
-  // Original still for sale, or (for a poster checkout) the print still is.
-  const stillHere = product ? isAvailable(product) || !!product.hasPoster : false;
+  // Original still for sale, or (for a print checkout) the print still is.
+  const stillHere = product ? isAvailable(product) || !!product.hasPoster || !!product.hasSmallPrint : false;
 
   return (
     <Layout categories={categories}>

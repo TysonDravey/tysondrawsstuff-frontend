@@ -1,34 +1,55 @@
 """
 "Artist holding the poster" photos for any painting.
 
-Templates are two studio photos of the same person holding a blank sheet: mockup/portrait_photo.png and
-mockup/landscape_photo.png. `build` finds the sheet in each (and her fingers over it) and saves a mask and the
-sheet's lighting; `make` prints the painting onto the sheet: the whole painting, centred with a thin paper
-border, shaded by the room light, fingers kept on top.
+Each template is a photo of someone holding a blank sheet, in its own folder under mockup/templates/NAME/:
+photo.png, mask.png (where the sheet shows, fingers cut out), shade.png (the room light on the sheet) and
+template.json (label and the sheet's four corners). `make` prints the painting onto the sheet: the whole
+sheet covered corner to corner, shaded by the room light, fingers kept on top. New templates are made in the
+Photo Tools window (tools/photo_tools/photo_tools.py: Templates > New template) by dragging four dots onto
+the sheet's corners; the sheet can be at an angle.
 
-    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py build                 # after changing a photo
-    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py make SLUG [SLUG…]    # writes mockups_out/SLUG-poster.jpg
+    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py templates            # list them
+    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py build [NAME…]       # redo mask/shade after changing a photo
+    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py make SLUG [SLUG…] [--template NAME]
+        # writes mockups_out/SLUG-poster.jpg (default template: the studio one that fits the painting's shape)
     tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py missing             # posters with no poster photo in Strapi
-    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py publish [SLUG…] [--replace-printful] [--redo] [--go]
-        # add the studio photo to the products in Strapi (dry run unless --go); --replace-printful also
-        # unlinks the old Printful "*poster*" photo (it stays in the Strapi media library); products that
-        # already have a studio photo are skipped unless --redo (e.g. after the painting photo changed)
+    tools\\venv\\Scripts\\python tools\\etsy\\poster_mockup.py publish [SLUG…] [--template NAME | --rotate]
+                                                       [--replace-printful] [--redo] [--go]
+        # add a studio photo to the products in Strapi (dry run unless --go). Products that already have a
+        # studio photo are skipped, unless --redo (then only the photo from that same template is replaced).
+        # --rotate takes turns through the templates that fit; --replace-printful also unlinks the old
+        # Printful "*poster*" photo (it stays in the Strapi media library).
+
+Uploaded files are named SLUG-studio-poster--TEMPLATE.jpg (older ones SLUG-studio-poster.jpg, made with the
+two original studio templates). The site's ?view=poster opens on the first photo named *studio-poster*.
 """
 from __future__ import annotations
 
 import io
 import json
+import re
+import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import requests
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 HERE = Path(__file__).resolve().parent
-TPL = HERE / "mockup"            # photos + templates (committed)
+TPL = HERE / "mockup"            # templates (committed)
+TEMPLATES = TPL / "templates"
 OUT = HERE / "mockups_out"       # generated images (git-ignored)
 STRAPI = "https://cms.tysondrawsstuff.com"
+LONG_SIDE = 1536                 # new template photos are scaled to this (the mask/light filters are tuned for it)
+STUDIO_TAG = "studio-poster"     # in the uploaded file name, so reruns can find (and replace) our own photos
 
 
 # --------------------------------------------------------------------------- Strapi
@@ -42,7 +63,9 @@ def product(slug: str) -> dict | None:
 
 def fetch(url: str) -> Image.Image:
     url = url if url.startswith("http") else STRAPI + url
-    return Image.open(io.BytesIO(requests.get(url, timeout=120).content))
+    r = requests.get(url, timeout=120)
+    r.raise_for_status()
+    return Image.open(io.BytesIO(r.content))
 
 
 def poster_photo(p: dict) -> dict | None:
@@ -50,21 +73,111 @@ def poster_photo(p: dict) -> dict | None:
     return next((i for i in (p.get("images") or [])[1:] if "poster" in i["name"].lower()), None)
 
 
+def upload_name(slug: str, t: "Template") -> str:
+    return f"{slug}-{STUDIO_TAG}--{t.name}.jpg"
+
+
+def template_of(image_name: str) -> str | None:
+    """Which template made this Strapi photo: its name, "legacy" for the older SLUG-studio-poster.jpg files
+    (made with the original studio templates), or None for photos that aren't ours."""
+    stem = image_name.rsplit(".", 1)[0]
+    if f"-{STUDIO_TAG}--" in stem:
+        return stem.split(f"-{STUDIO_TAG}--", 1)[1]
+    return "legacy" if STUDIO_TAG in stem else None
+
+
+def made_by(image_name: str, t: "Template") -> bool:
+    name = template_of(image_name)
+    return name == t.name or (t.legacy and name == "legacy")
+
+
 # --------------------------------------------------------------------------- templates
+
+@dataclass
+class Template:
+    name: str
+    label: str
+    corners: list            # [[x, y]] TL, TR, BR, BL on photo.png
+    rect: list | None        # [x, y, w, h] for the original front-on templates (drawn the old way, pixel-exact)
+    legacy: bool
+
+    @property
+    def dir(self) -> Path:
+        return TEMPLATES / self.name
+
+    @property
+    def size(self) -> tuple[float, float]:
+        return quad_size(self.corners)
+
+    @property
+    def orientation(self) -> str:
+        w, h = self.size
+        return shape_of(w, h)
+
+
+def quad_size(c: list) -> tuple[float, float]:
+    """Sheet width and height from its corners TL, TR, BR, BL (average of opposite edges)."""
+    d = lambda p, q: float(np.hypot(p[0] - q[0], p[1] - q[1]))  # noqa: E731
+    return (d(c[0], c[1]) + d(c[3], c[2])) / 2, (d(c[0], c[3]) + d(c[1], c[2])) / 2
+
+
+def shape_of(w: float, h: float) -> str:
+    return "landscape" if w > h * 1.05 else "portrait"
+
+
+def templates() -> list[Template]:
+    out = []
+    for d in sorted(TEMPLATES.iterdir()) if TEMPLATES.exists() else []:
+        f = d / "template.json"
+        if not f.exists():
+            continue
+        m = json.loads(f.read_text(encoding="utf-8"))
+        out.append(Template(d.name, m.get("label") or d.name, m["corners"], m.get("rect"), bool(m.get("legacy"))))
+    # the original studio ones first, then the rest by name
+    return sorted(out, key=lambda t: (not t.legacy, t.name))
+
+
+def template(name: str) -> Template:
+    for t in templates():
+        if t.name == name:
+            return t
+    raise SystemExit(f"No template called {name!r}. Have: {', '.join(t.name for t in templates())}")
+
+
+def fitting(art: Image.Image) -> list[Template]:
+    """Templates whose sheet has the painting's shape (portrait/landscape); all of them if none do."""
+    shape = shape_of(art.width, art.height)
+    ts = templates()
+    return [t for t in ts if t.orientation == shape] or ts
+
+
+def default_for(art: Image.Image) -> Template:
+    return fitting(art)[0]
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "template"
+
+
+# --------------------------------------------------------------------------- building a template
 
 def whiteish(a: np.ndarray) -> np.ndarray:
     mx, mn = a.max(-1), a.min(-1)
     return (mn > 175) & ((mx - mn) < 40)
 
 
+def paperish(a: np.ndarray) -> np.ndarray:
+    """Looser "paper" test: pale and grey, a bit darker allowed (the sheet's rim is in shadow)."""
+    mx, mn = a.max(-1), a.min(-1)
+    return whiteish(a) | ((mn > 120) & ((mx - mn) < 45))
+
+
 def find_sheet(white: np.ndarray) -> tuple[int, int, int, int]:
     """Bounding box of the blank sheet: the biggest region whose rows and columns are mostly white."""
-    H, W = white.shape
     rows = np.where(white.mean(1) > 0.25)[0]
     cols = np.where(white.mean(0) > 0.25)[0]
     y0, y1, x0, x1 = rows[0], rows[-1], cols[0], cols[-1]
     # Tighten each edge to where the sheet really is (the window/lamp glare is white too).
-    mid_r = slice((y0 + y1) // 2 - 40, (y0 + y1) // 2 + 40)
     band = white[y0:y1 + 1]
     col_frac = band.mean(0)
     xs = np.where(col_frac > 0.85)[0]
@@ -72,7 +185,6 @@ def find_sheet(white: np.ndarray) -> tuple[int, int, int, int]:
     row_frac = white[:, x0:x1 + 1].mean(1)
     ys = np.where(row_frac > 0.85)[0]
     y0, y1 = ys[0], ys[-1]
-    del mid_r
     return int(x0), int(y0), int(x1 - x0 + 1), int(y1 - y0 + 1)
 
 
@@ -82,16 +194,14 @@ def smooth(x: np.ndarray, r: int = 20, passes: int = 3) -> np.ndarray:
         for axis in (0, 1):
             c = np.cumsum(np.pad(x, [(r + 1, r) if i == axis else (0, 0) for i in range(2)], mode="edge"),
                           axis=axis)
-            x = (np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis)
+            x =(np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis)
                  - np.take(c, range(0, c.shape[axis] - 2 * r - 1), axis=axis)) / (2 * r + 1)
     return x
 
 
 def grow_sheet(a: np.ndarray, x0: int, y0: int, w: int, h: int):
-    """Push each edge out to the real paper edge: the sheet's rim is in shadow, so a looser "paper" test
-    (pale and grey, a bit darker allowed) is used there. Returns the rectangle and the paper mask."""
-    mx, mn = a.max(-1), a.min(-1)
-    paper = whiteish(a) | ((mn > 120) & ((mx - mn) < 45))
+    """Push each edge out to the real paper edge. Returns the rectangle and the paper mask."""
+    paper = paperish(a)
     x1, y1 = x0 + w - 1, y0 + h - 1
     for _ in range(60):
         moved = False
@@ -108,66 +218,153 @@ def grow_sheet(a: np.ndarray, x0: int, y0: int, w: int, h: int):
     return x0, y0, x1 - x0 + 1, y1 - y0 + 1, paper
 
 
-def build() -> None:
-    meta = {}
-    for kind in ("portrait", "landscape"):
-        photo = Image.open(TPL / f"{kind}_photo.png").convert("RGB")
-        a = np.asarray(photo).astype(float)
-        white = whiteish(a)
-        x0, y0, w, h = find_sheet(white)
-        x0, y0, w, h, white = grow_sheet(a, x0, y0, w, h)
-        inrect = np.zeros(white.shape, bool)
-        inrect[y0:y0 + h, x0:x0 + w] = True
-        sheet = inrect & white
-        m = Image.fromarray(sheet.astype(np.uint8) * 255)
-        m = m.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))   # fill paper-texture specks
-        m = m.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))   # drop specks on fingers
-        m = m.filter(ImageFilter.MaxFilter(3))   # cover the pale blended pixels at the finger edges
-        rect = Image.new("L", m.size, 0)
-        rect.paste(255, (x0, y0, x0 + w, y0 + h))
-        m = Image.fromarray(np.minimum(np.asarray(m), np.asarray(rect)))   # never past the sheet
-        m = m.filter(ImageFilter.GaussianBlur(0.6))
-        m.save(TPL / f"{kind}_mask.png")
-        # Room light on the sheet: its brightness, smoothed, with the fingers filled in from around them.
-        lum = a.mean(-1) * sheet
-        num, den = smooth(lum), smooth(sheet.astype(float))
-        shade = np.where(den > 0.05, num / np.maximum(den, 1e-3), 235.0) / 240.0
-        shade = np.clip(shade, 0.7, 1.04)
-        Image.fromarray(np.clip(shade * 200, 0, 255).astype(np.uint8)).save(TPL / f"{kind}_shade.png")
-        meta[kind] = [x0, y0, w, h]
-        print(f"{kind}: sheet at x={x0} y={y0} {w}x{h} (ratio {w / h:.3f})")
-    (TPL / "templates.json").write_text(json.dumps(meta, indent=2))
+def suggest_corners(photo: Image.Image) -> list[list[float]]:
+    """A first guess at the sheet's corners (the biggest white rectangle), for the dots to start from."""
+    W, H = photo.size
+    try:
+        a = np.asarray(photo.convert("RGB")).astype(float)
+        x0, y0, w, h = find_sheet(whiteish(a))
+        x0, y0, w, h, _ = grow_sheet(a, x0, y0, w, h)
+        if w > W * 0.08 and h > H * 0.08:
+            return [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
+    except (IndexError, ValueError):
+        pass
+    return [[W * .3, H * .3], [W * .7, H * .3], [W * .7, H * .7], [W * .3, H * .7]]
+
+
+def load_photo(path: str | Path) -> Image.Image:
+    """A photo the right way up (phone EXIF rotation), RGB, at most LONG_SIDE on its long side."""
+    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    s = LONG_SIDE / max(im.size)
+    return im.resize((round(im.width * s), round(im.height * s)), Image.LANCZOS) if s < 1 else im
+
+
+def _mask_and_shade(a: np.ndarray, sheet: np.ndarray, region: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """`sheet`: paper pixels inside the sheet; `region`: the sheet's outline (L, 255 inside)."""
+    m = Image.fromarray(sheet.astype(np.uint8) * 255)
+    m = m.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))   # fill paper-texture specks
+    m = m.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))   # drop specks on fingers
+    m = m.filter(ImageFilter.MaxFilter(3))   # cover the pale blended pixels at the finger edges
+    m = Image.fromarray(np.minimum(np.asarray(m), np.asarray(region)))   # never past the sheet
+    m = m.filter(ImageFilter.GaussianBlur(0.6))
+    # Room light on the sheet: its brightness, smoothed, with the fingers filled in from around them.
+    lum = a.mean(-1) * sheet
+    num, den = smooth(lum), smooth(sheet.astype(float))
+    shade = np.where(den > 0.05, num / np.maximum(den, 1e-3), 235.0) / 240.0
+    shade = np.clip(shade, 0.7, 1.04)
+    return m, Image.fromarray(np.clip(shade * 200, 0, 255).astype(np.uint8))
+
+
+def analyse(photo: Image.Image, corners: list) -> tuple[Image.Image, Image.Image]:
+    """Mask and shade for a sheet with these four corners (any angle)."""
+    a = np.asarray(photo.convert("RGB")).astype(float)
+    region = Image.new("L", photo.size, 0)
+    ImageDraw.Draw(region).polygon([tuple(p) for p in corners], fill=255)
+    sheet = (np.asarray(region) > 0) & paperish(a)
+    return _mask_and_shade(a, sheet, region)
+
+
+def save_template(name: str, label: str, photo: Image.Image, corners: list, source: str = "") -> Template:
+    """Write a new (or re-cornered) template. `photo` should come from load_photo()."""
+    d = TEMPLATES / name
+    d.mkdir(parents=True, exist_ok=True)
+    mask, shade = analyse(photo, corners)
+    photo.convert("RGB").save(d / "photo.png")
+    mask.save(d / "mask.png")
+    shade.save(d / "shade.png")
+    corners = [[round(float(x), 1), round(float(y), 1)] for x, y in corners]
+    meta = {"label": label, "corners": corners}
+    if source:
+        meta["source"] = source
+    (d / "template.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return template(name)
+
+
+def delete_template(name: str) -> None:
+    shutil.rmtree(TEMPLATES / name)
+
+
+def rebuild(t: Template) -> None:
+    """Redo mask and shade from photo.png (after editing the photo)."""
+    photo = Image.open(t.dir / "photo.png").convert("RGB")
+    if not t.rect:
+        save_template(t.name, t.label, photo, t.corners)
+        return
+    # The original studio templates: the sheet is found automatically (front-on rectangle).
+    a = np.asarray(photo).astype(float)
+    x0, y0, w, h = find_sheet(whiteish(a))
+    x0, y0, w, h, paper = grow_sheet(a, x0, y0, w, h)
+    inrect = np.zeros(paper.shape, bool)
+    inrect[y0:y0 + h, x0:x0 + w] = True
+    region = Image.new("L", photo.size, 0)
+    region.paste(255, (x0, y0, x0 + w, y0 + h))
+    mask, shade = _mask_and_shade(a, inrect & paper, region)
+    mask.save(t.dir / "mask.png")
+    shade.save(t.dir / "shade.png")
+    meta = json.loads((t.dir / "template.json").read_text(encoding="utf-8"))
+    meta.update(rect=[x0, y0, w, h], corners=[[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]])
+    (t.dir / "template.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"{t.name}: sheet at x={x0} y={y0} {w}x{h} (ratio {w / h:.3f})")
 
 
 # --------------------------------------------------------------------------- making one
 
-def make(art: Image.Image) -> Image.Image:
-    meta = json.loads((TPL / "templates.json").read_text())
-    art = art.convert("RGB")
-    kind = "landscape" if art.width > art.height * 1.05 else "portrait"
-    x0, y0, w, h = meta[kind]
-    photo = Image.open(TPL / f"{kind}_photo.png").convert("RGB")
-    mask = Image.open(TPL / f"{kind}_mask.png").convert("L")
-    shade = np.asarray(Image.open(TPL / f"{kind}_shade.png").convert("L")).astype(float) / 200.0
+def coeffs(dst, src):
+    """Perspective coefficients for Image.transform: output point dst[i] samples input point src[i]."""
+    a, b = [], []
+    for (x, y), (X, Y) in zip(dst, src):
+        a += [[x, y, 1, 0, 0, 0, -X * x, -X * y], [0, 0, 0, x, y, 1, -Y * x, -Y * y]]
+        b += [X, Y]
+    return np.linalg.solve(np.array(a, float), np.array(b, float))
 
-    # Painting covers the whole sheet, corner to corner (centre-cropped where its shape differs from the sheet's).
+
+def cover(art: Image.Image, w: int, h: int) -> Image.Image:
+    """The painting scaled to cover w×h, centre-cropped where its shape differs from the sheet's."""
     s = max(w / art.width, h / art.height)
     rw, rh = max(w, round(art.width * s)), max(h, round(art.height * s))
     cx, cy = (rw - w) // 2, (rh - h) // 2
-    a = np.asarray(art.resize((rw, rh), Image.LANCZOS).crop((cx, cy, cx + w, cy + h))).astype(float)
+    return art.resize((rw, rh), Image.LANCZOS).crop((cx, cy, cx + w, cy + h))
+
+
+def make(art: Image.Image, tpl: Template | str | None = None) -> Image.Image:
+    """The painting on the sheet. `tpl`: a Template, a template name, or None for the default that fits."""
+    art = art.convert("RGB")
+    t = tpl if isinstance(tpl, Template) else template(tpl) if tpl else default_for(art)
+    return render(art, Image.open(t.dir / "photo.png"), Image.open(t.dir / "mask.png"),
+                  Image.open(t.dir / "shade.png"), t.corners, t.rect)
+
+
+def render(art: Image.Image, photo: Image.Image, mask: Image.Image, shade_img: Image.Image, corners: list,
+           rect: list | None = None) -> Image.Image:
+    """make() without the template files (the template editor previews unsaved corners with this)."""
+    art, photo, mask = art.convert("RGB"), photo.convert("RGB"), mask.convert("L")
+    shade = np.asarray(shade_img.convert("L")).astype(float) / 200.0
     painted = np.asarray(photo).astype(float).copy()
-    painted[y0:y0 + h, x0:x0 + w] = a * shade[y0:y0 + h, x0:x0 + w, None]
+
+    if rect:     # front-on sheet: paste straight in (exactly as these templates have always been made)
+        x0, y0, w, h = rect
+        a = np.asarray(cover(art, w, h)).astype(float)
+        painted[y0:y0 + h, x0:x0 + w] = a * shade[y0:y0 + h, x0:x0 + w, None]
+    else:        # sheet at an angle: warp the painting onto its four corners
+        w, h = (max(1, round(v)) for v in quad_size(corners))
+        flat = cover(art, w, h)
+        warped = flat.transform(photo.size, Image.PERSPECTIVE,
+                                coeffs(corners, [(0, 0), (w, 0), (w, h), (0, h)]), Image.BICUBIC)
+        a = np.asarray(warped).astype(float)
+        inside = np.asarray(mask) > 0
+        painted[inside] = (a * shade[..., None])[inside]
+
     painted = Image.fromarray(np.clip(painted, 0, 255).astype(np.uint8))
     return Image.composite(painted, photo, mask)
 
 
-def make_for(slug: str) -> Path | None:
+def make_for(slug: str, tpl: str | None = None) -> Path | None:
     p = product(slug)
     if not p or not p.get("images"):
         return None
     OUT.mkdir(exist_ok=True)
     out = OUT / f"{slug}-poster.jpg"
-    make(fetch(p["images"][0]["url"])).save(out, "JPEG", quality=90)
+    make(fetch(p["images"][0]["url"]), tpl).save(out, "JPEG", quality=90)
     return out
 
 
@@ -175,67 +372,132 @@ def missing() -> list[str]:
     r = requests.get(STRAPI + "/api/products", timeout=60, params={
         "filters[hasPoster][$eq]": "true", "pagination[limit]": 200,
         "populate[images][fields][0]": "name", "populate[images][fields][1]": "url"})
+    r.raise_for_status()
     return [p["slug"] for p in r.json()["data"] if not poster_photo(p)]
 
 
-STUDIO_TAG = "studio-poster"  # in the uploaded file name, so reruns can find (and replace) our own photo
+# --------------------------------------------------------------------------- publishing to Strapi
 
-
-def publish(slugs: list[str], replace_printful: bool, dry: bool, redo: bool = False) -> None:
-    """Upload the studio photo to each poster product in Strapi (added after its other photos).
-    Needs STRAPI_WRITE_TOKEN with Upload > upload, plus Product find/update."""
+def _sd():
     sys.path.insert(0, str(HERE.parent / "describe"))
     import strapi_desc as sd  # token + Strapi URL from .env.railway
+    return sd
+
+
+def poster_products() -> list[dict]:
+    """Every poster product (drafts too, newest first), with images (id, name, url) and `live` (published).
+    Needs STRAPI_WRITE_TOKEN."""
+    sd = _sd()
     hdr = sd.headers()
     params = {"filters[hasPoster][$eq]": "true", "pagination[limit]": 200, "status": "draft",
+              "sort[0]": "createdAt:desc", "fields[0]": "title", "fields[1]": "slug",
               "populate[images][fields][0]": "name", "populate[images][fields][1]": "url"}
     r = requests.get(sd.BASE + "/api/products", params=params, headers=hdr, timeout=60)
     r.raise_for_status()
-    live = {p["documentId"] for p in requests.get(sd.BASE + "/api/products", headers=hdr, timeout=60, params={
-        **params, "status": "published"}).json()["data"]}
-    for p in r.json()["data"]:
+    pub = requests.get(sd.BASE + "/api/products", headers=hdr, timeout=60, params={**params, "status": "published"})
+    pub.raise_for_status()
+    live = {p["documentId"] for p in pub.json()["data"]}
+    rows = r.json()["data"]
+    for p in rows:
+        p["live"] = p["documentId"] in live
+        p["images"] = p.get("images") or []
+    return rows
+
+
+def studio_photos(p: dict) -> list[str]:
+    """Names of the templates behind this product's studio photos ("legacy" for the older ones)."""
+    return [n for n in (template_of(i["name"]) for i in p["images"][1:]) if n]
+
+
+def add_studio_photo(p: dict, t: Template, art: Image.Image | None = None, replace_printful: bool = False,
+                     image: Image.Image | None = None) -> str:
+    """Upload a studio photo made with template `t` and add it after the product's other photos. Only a photo
+    from this same template is replaced; everything else stays. `art`: the painting (default: the product's
+    first photo); `image`: an already-made result, to skip making it again. Returns what was done."""
+    sd = _sd()
+    hdr = sd.headers()
+    imgs = p["images"]
+    if not imgs:
+        raise RuntimeError(f"{p['slug']} has no photos in Strapi yet; add the painting photo first.")
+    if image is None:
+        image = make(art if art is not None else fetch(imgs[0]["url"]), t)
+    keep = [imgs[0]] + [i for i in imgs[1:] if not made_by(i["name"], t)
+                        and not (replace_printful and "poster" in i["name"].lower() and not template_of(i["name"]))]
+    dropped = [i["name"] for i in imgs if i not in keep]
+    buf = io.BytesIO()
+    image.convert("RGB").save(buf, "JPEG", quality=90)
+    name = (p.get("title") or p["slug"]).replace(" - Original Art", "").strip()
+    up = requests.post(sd.BASE + "/api/upload", headers=hdr, timeout=180,
+                       files={"files": (upload_name(p["slug"], t), buf.getvalue(), "image/jpeg")},
+                       data={"fileInfo": json.dumps({"alternativeText":
+                             f"{name} poster print, held up in an art studio"})})
+    if not up.ok:
+        raise RuntimeError(f"Upload failed {up.status_code}: {up.text[:300]}")
+    new = up.json()[0]
+    q = {"status": "published"} if p.get("live") else {}
+    u = requests.put(f"{sd.BASE}/api/products/{p['documentId']}", params=q, headers=hdr, timeout=60,
+                     json={"data": {"images": [i["id"] for i in keep] + [new["id"]]}})
+    if not u.ok:
+        raise RuntimeError(f"Product update failed {u.status_code}: {u.text[:300]}")
+    p["images"] = keep + [{"id": new["id"], "name": new.get("name", upload_name(p["slug"], t)), "url": new.get("url", "")}]
+    return f"{p['slug']}: +{t.name} photo" + (f", removed {', '.join(dropped)}" if dropped else "")
+
+
+def publish(slugs: list[str], replace_printful: bool, dry: bool, redo: bool = False,
+            tpl: str | None = None, rotate: bool = False) -> None:
+    """Add a studio photo to each poster product in Strapi (after its other photos). Products that already
+    have one are skipped unless `redo`. Needs STRAPI_WRITE_TOKEN with Upload > upload, plus Product find/update."""
+    turn = 0
+    for p in poster_products():
         if slugs and p["slug"] not in slugs:
             continue
-        imgs = p.get("images") or []
-        if not imgs or (not redo and any(STUDIO_TAG in i["name"] for i in imgs)):
+        if not p["images"] or (not redo and studio_photos(p)):
             continue
-        keep = [i for i in imgs if STUDIO_TAG not in i["name"]
-                and not (replace_printful and i is not imgs[0] and "poster" in i["name"].lower())]
-        dropped = [i["name"] for i in imgs if i not in keep]
-        print(f"{p['slug']}: +studio photo" + (f", removing {', '.join(dropped)}" if dropped else ""))
+        art = fetch(p["images"][0]["url"])
+        if tpl:
+            t = template(tpl)
+        elif rotate:
+            fits = fitting(art)
+            t, turn = fits[turn % len(fits)], turn + 1
+        else:
+            t = default_for(art)
         if dry:
+            old = [i["name"] for i in p["images"][1:] if made_by(i["name"], t)
+                   or (replace_printful and "poster" in i["name"].lower() and not template_of(i["name"]))]
+            print(f"{p['slug']}: +{t.name} photo" + (f", removing {', '.join(old)}" if old else ""))
             continue
-        buf = io.BytesIO()
-        make(fetch(imgs[0]["url"])).save(buf, "JPEG", quality=90)
-        name = p["title"].replace(" - Original Art", "").strip()
-        up = requests.post(sd.BASE + "/api/upload", headers=hdr, timeout=180,
-                           files={"files": (f"{p['slug']}-{STUDIO_TAG}.jpg", buf.getvalue(), "image/jpeg")},
-                           data={"fileInfo": json.dumps({"alternativeText":
-                                 f"{name} poster print, held up in an art studio"})})
-        if not up.ok:
-            sys.exit(f"Upload failed {up.status_code}: {up.text[:300]}")
-        new_id = up.json()[0]["id"]
-        q = {"status": "published"} if p["documentId"] in live else {}
-        u = requests.put(f"{sd.BASE}/api/products/{p['documentId']}", params=q, headers=hdr, timeout=60,
-                         json={"data": {"images": [i["id"] for i in keep] + [new_id]}})
-        if not u.ok:
-            sys.exit(f"Product update failed {u.status_code}: {u.text[:300]}")
+        try:
+            print(add_studio_photo(p, t, art, replace_printful))
+        except RuntimeError as e:
+            sys.exit(str(e))
 
 
 def main() -> None:
     a = sys.argv[1:]
+    flags = {x for x in a[1:] if x.startswith("--")}
+    tpl = None
+    if "--template" in a:
+        i = a.index("--template")
+        tpl = a[i + 1] if i + 1 < len(a) else sys.exit("--template needs a name")
+        template(tpl)  # fail early on a typo
+        a = a[:i] + a[i + 2:]
+    words = [x for x in a[1:] if not x.startswith("--")]
     if a[:1] == ["publish"]:
-        flags = {x for x in a[1:] if x.startswith("--")}
-        publish([x for x in a[1:] if not x.startswith("--")], "--replace-printful" in flags,
-                dry="--go" not in flags, redo="--redo" in flags)
+        publish(words, "--replace-printful" in flags, dry="--go" not in flags, redo="--redo" in flags,
+                tpl=tpl, rotate="--rotate" in flags)
         if "--go" not in flags:
             print("\nDry run. Add --go to upload.")
-        return
-    if a[:1] == ["build"]:
-        build()
-    elif a[:1] == ["make"] and len(a) > 1:
-        for slug in a[1:]:
-            print(slug, "->", make_for(slug) or "no product/photo")
+    elif a[:1] == ["build"]:
+        for t in templates():
+            if not words or t.name in words:
+                rebuild(t)
+    elif a[:1] == ["templates"]:
+        for t in templates():
+            w, h = t.size
+            print(f"{t.name:24} {t.orientation:9} {round(w)}x{round(h)}  {t.label}")
+    elif a[:1] == ["make"] and words:
+        for slug in words:
+            print(slug, "->", make_for(slug, tpl) or "no product/photo")
     elif a[:1] == ["missing"]:
         print("\n".join(missing()))
     else:

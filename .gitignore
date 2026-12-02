@@ -48,6 +48,7 @@ next-env.d.ts
 # TDS Railway tray (tools/tds_tray.py)
 /tools/venv/
 /tools/*.log
+/tools/*/*.log
 /tools/__pycache__/
 
 # Full-size product images must never ship with the site (local-mode sync output only)

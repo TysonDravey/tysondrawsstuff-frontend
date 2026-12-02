@@ -61,7 +61,8 @@ function purchasedPiece(session: Stripe.Checkout.Session) {
   const v = session.metadata?.variant;
   return {
     title: displayTitle(session.metadata?.productTitle ?? ''),
-    variant: (v === 'poster' || v === 'original' ? v : 'other') as 'poster' | 'original' | 'other',
+    variant: (v === 'poster' || v === 'original' || v === 'small-print' ? v : 'other') as
+      'poster' | 'original' | 'small-print' | 'other',
     image: slug ? getProductImages(slug)[0] : undefined,
   };
 }
@@ -103,10 +104,16 @@ function SuccessContent({ session, categories }: { session: ExpandedSession | nu
 
   const piece = purchasedPiece(session);
   const firstName = (shippingName || customerName || '').trim().split(/\s+/)[0];
-  const headline = { original: 'It’s yours.', poster: 'Your poster is on its way.', other: 'Thank you!' }[piece.variant];
+  const headline = {
+    original: 'It’s yours.',
+    poster: 'Your poster is on its way.',
+    'small-print': 'Your print is on its way.',
+    other: 'Thank you!',
+  }[piece.variant];
   const lede = {
     original: `${piece.title || 'This piece'} is coming off the wall and heading to you. Thank you for giving it a home.`,
     poster: `A print of ${piece.title || 'the piece'} is heading your way. Thank you!`,
+    'small-print': `An 8×10 print of ${piece.title || 'the piece'} is heading your way. Thank you!`,
     other: 'Your order is confirmed. Thank you!',
   }[piece.variant];
 

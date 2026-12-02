@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import Stripe from 'stripe';
 import fs from 'fs';
 import path from 'path';
-import { type Product } from '@/lib/api';
+import { type GlobalSettings, type Product } from '@/lib/api';
 import { getProductImages } from '@/lib/images';
 import { ORIGINAL_METADATA_KEY, checkOriginalAvailability } from '@/lib/original-sales';
 import { createBrandedSession } from '@/lib/stripe-branding';
@@ -29,7 +29,7 @@ function getProductBySlug(slug: string): Product | null {
   }
 }
 
-function getSiteSettings(): { posterPrice?: number } {
+function getSiteSettings(): GlobalSettings {
   try {
     const settingsPath = path.join(process.cwd(), 'public', 'site-settings.json');
     const settingsData = fs.readFileSync(settingsPath, 'utf-8');
@@ -65,7 +65,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (variant !== 'original' && variant !== 'poster') {
+    if (variant !== 'original' && variant !== 'poster' && variant !== 'small-print') {
       return NextResponse.json({ error: 'Invalid variant' }, { status: 400 });
     }
 
@@ -76,6 +76,9 @@ export async function POST(request: NextRequest) {
     }
     if (variant === 'poster' && product.hasPoster !== true) {
       return NextResponse.json({ error: 'No poster available for this piece' }, { status: 400 });
+    }
+    if (variant === 'small-print' && product.hasSmallPrint !== true) {
+      return NextResponse.json({ error: 'No 8×10 print available for this piece' }, { status: 400 });
     }
     // The sold flag above only updates on rebuild; Stripe knows about a sale right away,
     // and about someone else being partway through buying this original.
@@ -107,6 +110,15 @@ export async function POST(request: NextRequest) {
       }
       checkoutPrice = siteSettings.posterPrice;
       productName = `${product.title} (Poster)`;
+    }
+
+    if (variant === 'small-print') {
+      const { smallPrintPrice } = getSiteSettings();
+      if (!smallPrintPrice) {
+        return NextResponse.json({ error: '8×10 print pricing not configured' }, { status: 400 });
+      }
+      checkoutPrice = smallPrintPrice;
+      productName = `${product.title} (8×10 print)`;
     }
 
     // Convert CAD to cents for Stripe

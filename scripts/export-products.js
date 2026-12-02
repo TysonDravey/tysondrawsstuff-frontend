@@ -118,6 +118,7 @@ async function main() {
     const globalData = await fetchGlobalSettings();
     const siteSettings = {
       posterPrice: globalData.posterPrice || null,
+      smallPrintPrice: globalData.smallPrintPrice || null,
     };
 
     fs.writeFileSync(SETTINGS_OUTPUT_FILE, JSON.stringify(siteSettings, null, 2));
@@ -125,10 +126,13 @@ async function main() {
     if (siteSettings.posterPrice) {
       console.log(`   Poster price: $${siteSettings.posterPrice}`);
     }
+    if (siteSettings.smallPrintPrice) {
+      console.log(`   8x10 print price: $${siteSettings.smallPrintPrice}`);
+    }
   } catch (error) {
     console.error('❌ Failed to export site settings:', error.message);
     console.warn('⚠️  Creating default site settings file');
-    fs.writeFileSync(SETTINGS_OUTPUT_FILE, JSON.stringify({ posterPrice: null }, null, 2));
+    fs.writeFileSync(SETTINGS_OUTPUT_FILE, JSON.stringify({ posterPrice: null, smallPrintPrice: null }, null, 2));
   }
 }
 

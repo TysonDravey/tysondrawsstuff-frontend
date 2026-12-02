@@ -33,8 +33,8 @@ interface BuyButtonProps {
   productSlug: string;
   price: number;
   productTitle: string;
-  variant?: 'original' | 'poster';
-  /** Button text; defaults to "Buy original/poster · $price". */
+  variant?: 'original' | 'poster' | 'small-print';
+  /** Button text; defaults to "Buy the original / poster / 8×10 print · $price". */
   label?: string;
 }
 
@@ -60,7 +60,11 @@ export default function BuyButton({ productSlug, price, productTitle, variant = 
   const isTestMode = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY?.startsWith('pk_test_');
 
   const amount = Number.isInteger(price) ? `$${price}` : `$${price.toFixed(2)}`;
-  const label = customLabel ?? (variant === 'poster' ? `Buy poster · ${amount}` : `Buy the original · ${amount}`);
+  const label = customLabel ?? {
+    original: `Buy the original · ${amount}`,
+    poster: `Buy poster · ${amount}`,
+    'small-print': `Buy 8×10 print · ${amount}`,
+  }[variant];
 
   const handleBuyNow = async () => {
     setLoading(true);
@@ -120,7 +124,7 @@ export default function BuyButton({ productSlug, price, productTitle, variant = 
         onClick={handleBuyNow}
         disabled={loading}
         className={`w-full rounded disabled:opacity-50 disabled:cursor-not-allowed relative transition-colors ${
-          variant === 'poster'
+          variant !== 'original'
             ? 'py-3 px-5 border border-primary text-foreground font-semibold hover:bg-primary hover:text-primary-foreground'
             : 'py-4 px-6 bg-primary text-primary-foreground font-bold text-base hover:bg-[#F4B868]'
         }`}

@@ -35,7 +35,7 @@ function PosterCard({ product, posterPrice }: { product: Product; posterPrice?: 
         {posterPrice ? <span className="text-[15px] whitespace-nowrap">${posterPrice}</span> : null}
       </div>
       <p className="text-[13px] text-muted-foreground mt-0.5">
-        Poster print{product.sold === true ? ' · original sold' : ' · original also available'}
+        Poster print{product.hasSmallPrint ? ' · 8×10 too' : ''}{product.sold === true ? ' · original sold' : ' · original also available'}
       </p>
     </Link>
   );

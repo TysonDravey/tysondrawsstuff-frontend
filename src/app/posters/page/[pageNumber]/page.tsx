@@ -76,7 +76,9 @@ export default async function PostersPagePaginated({ params }: PostersPagePagina
       trail={[['Posters', '/posters/'], [`Page ${pageNum}`]]}
       eyebrow="Prints"
       title="Posters"
-      intro={<>Poster prints of the originals{posterPrice ? `, ${formatPrice(posterPrice)} each` : ''}. Free shipping within Canada.</>}
+      intro={<>Poster prints of the originals{posterPrice ? `, ${formatPrice(posterPrice)} each` : ''}.
+        {globalSettings.smallPrintPrice ? ` Some also come as 8×10 prints, ${formatPrice(globalSettings.smallPrintPrice)}.` : ''}
+        {' '}Free shipping within Canada.</>}
       pagination={{ ...pagination, baseUrl: '/posters' }}
     >
       <ProductGrid products={products} poster posterPrice={posterPrice} />

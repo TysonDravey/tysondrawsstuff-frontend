@@ -258,7 +258,16 @@ ${orderData.shippingAddress.city}, ${orderData.shippingAddress.state} ${orderDat
 ${orderData.shippingAddress.country}
     ` : 'No shipping address provided';
 
-    const variantLabel = orderData.variant === 'poster' ? 'Poster Print' : 'Original';
+    const variantLabel =
+      orderData.variant === 'poster' ? 'Poster Print'
+        : orderData.variant === 'small-print' ? '8x10 Print'
+        : 'Original';
+    // 8×10s come from the stack at home, not the print shop: say so loudly.
+    const shipNote = orderData.variant === 'small-print' ? `
+        <div class="section" style="border-left-color: #640006;">
+            <h2>✉️ 8x10 print: ship this one yourself</h2>
+            <p>From your own stack of 8x10s, flat in a rigid mailer by Lettermail (oversized). Shipping was included in the price.</p>
+        </div>` : '';
 
     const productInfo = `
 Product: ${orderData.productTitle}
@@ -308,6 +317,7 @@ ${orderData.orderNotes}
     </div>
 
     <div class="content">
+        ${shipNote}
         ${photoBlock}
 
         <div class="section">

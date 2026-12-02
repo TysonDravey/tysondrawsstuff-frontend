@@ -2,7 +2,7 @@ import { notFound } from 'next/navigation';
 import Link from 'next/link';
 import type { Metadata } from 'next';
 import Layout from '@/components/Layout';
-import { fetchProductBySlug, fetchProductSlugs, fetchCategoriesWithProducts, fetchProductsByCategory, fetchProductsByShow, fetchGlobal, type Product } from '@/lib/api';
+import { fetchProductBySlug, fetchProductSlugs, fetchCategoriesWithProducts, fetchProductsByCategory, fetchProductsByShow, fetchGlobal, SMALL_PRINT_SIZE, type Product } from '@/lib/api';
 import BuyButton from '@/components/BuyButton';
 import ImageGallery from '@/components/ImageGallery';
 import ProductNavigation from '@/components/ProductNavigation';
@@ -126,6 +126,7 @@ export default async function ProductPage({ params }: ProductPageProps) {
   const sold = product.sold === true;
   const show = activeShow(product);
   const posterPrice = product.hasPoster ? globalSettings.posterPrice : undefined;
+  const smallPrintPrice = product.hasSmallPrint ? globalSettings.smallPrintPrice : undefined;
 
   // Originals: story ("Sometimes…") + details (medium, size, framing). Books/merch: the full text.
   const { story, subject, details } = original
@@ -275,6 +276,22 @@ export default async function ProductPage({ params }: ProductPageProps) {
                   <li className="py-2 text-soft">Unframed, ships flat</li>
                 </ul>
                 <BuyButton productSlug={product.slug} price={posterPrice} productTitle={product.title} variant="poster" />
+              </div>
+            ) : null}
+
+            {/* 8×10 print: a smaller, cheaper print of some pieces, shipping included */}
+            {smallPrintPrice ? (
+              <div id="print" className="scroll-mt-28 rounded border border-border bg-card p-5 flex flex-col gap-4">
+                <div>
+                  <p className="font-display text-xl">{SMALL_PRINT_SIZE} print · {formatPrice(smallPrintPrice)}</p>
+                  <p className="text-sm text-soft mt-1">Sized for a standard {SMALL_PRINT_SIZE} frame.</p>
+                </div>
+                <ul className="divide-y divide-border border-y border-border text-sm">
+                  <li className="py-2 text-soft">{SMALL_PRINT_SIZE}, printed on paper</li>
+                  <li className="py-2 text-soft">Unframed, ships flat</li>
+                  <li className="py-2 text-soft">Free shipping within Canada</li>
+                </ul>
+                <BuyButton productSlug={product.slug} price={smallPrintPrice} productTitle={product.title} variant="small-print" />
               </div>
             ) : null}
             {bodyHtml && (

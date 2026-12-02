@@ -567,6 +567,14 @@ def action_describe(icon, item):
     _bg(wake_strapi)  # Strapi may be asleep; the editor's first load waits for it anyway
 
 
+def action_photo_tools(icon, item):
+    """Opens Photo Tools (tools/photo_tools/photo_tools.py): studio poster photos, templates, frame corners."""
+    pyw = TOOLS_DIR / "venv" / "Scripts" / "pythonw.exe"
+    subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(TOOLS_DIR / "photo_tools" / "photo_tools.py")],
+                     cwd=str(FRONTEND_DIR), creationflags=NO_WINDOW)
+    _bg(wake_strapi)  # the poster list comes from Strapi, which may be asleep
+
+
 def action_edit_config(icon, item):
     subprocess.Popen(["notepad.exe", str(CONFIG_FILE)], creationflags=NO_WINDOW)
 
@@ -624,6 +632,7 @@ def build_menu() -> pystray.Menu:
         M("✏️  Open Strapi Admin", action_open_admin, default=True),
         M("⏰  Wake Strapi", action_wake, enabled=lambda i: not _state["busy"]),
         M("📝  Description Editor", action_describe),
+        M("🖼️  Photo Tools", action_photo_tools),
         S,
         M("🔍  Deploy Preview", action_deploy_preview, enabled=lambda i: not _state["busy"]),
         M("👀  Open Preview Site", action_open_preview),

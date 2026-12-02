@@ -89,6 +89,8 @@ export interface Product {
   featured: boolean;
   sold: boolean;
   hasPoster?: boolean;
+  /** An 8×10 print is for sale too (SMALL_PRINT_SIZE; Tyson ships these herself, by Lettermail). */
+  hasSmallPrint?: boolean;
   /** How the piece is framed on the home page salon wall; 'auto' (or missing) = picked for it. */
   frame?: string; // 'auto' | 'none' | one of FRAME_NAMES (src/lib/frames.ts)
   images?: StrapiImage[];
@@ -115,7 +117,12 @@ export interface StrapiResponse<T> {
 
 export interface GlobalSettings {
   posterPrice?: number;
+  /** Price of the 8×10 prints, shipping included (products with hasSmallPrint). */
+  smallPrintPrice?: number;
 }
+
+/** Size of the small prints (hasSmallPrint / smallPrintPrice), as shown on the site and in order emails. */
+export const SMALL_PRINT_SIZE = '8 × 10″';
 
 // Load site settings from static JSON file (for runtime when Strapi is not available)
 function loadStaticSiteSettings(): GlobalSettings {
@@ -152,9 +159,10 @@ export async function fetchGlobal(): Promise<GlobalSettings> {
       return {};
     }
 
-    const result: StrapiResponse<{ posterPrice?: number }> = await response.json();
+    const result: StrapiResponse<GlobalSettings> = await response.json();
     return {
       posterPrice: result.data.posterPrice,
+      smallPrintPrice: result.data.smallPrintPrice,
     };
   } catch {
     console.warn('Strapi not available for global settings, returning defaults');
