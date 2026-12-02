@@ -570,6 +570,26 @@ export async function fetchPosterProductsPaginated(page: number = 1, limit: numb
   }
 }
 
+/** Every product with an 8×10 print (hasSmallPrint), newest first. */
+export async function fetchSmallPrintProducts(): Promise<Product[]> {
+  try {
+    const staticProducts = Object.values(loadStaticProducts());
+    if (staticProducts.length > 0) {
+      return staticProducts
+        .filter(product => product.hasSmallPrint === true)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    }
+  } catch {
+    console.warn('Failed to load 8×10 products from static data, trying Strapi...');
+  }
+  const response = await fetchWithTimeout(`${STRAPI_URL}/api/products?populate=*&filters[hasSmallPrint][$eq]=true&pagination[pageSize]=200&sort[0]=createdAt:desc`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch 8×10 products from Strapi. Build aborted to prevent deploying empty content.');
+  }
+  const result: StrapiResponse<Product[]> = await response.json();
+  return result.data;
+}
+
 // Show API functions
 export async function fetchShows(): Promise<Show[]> {
   try {

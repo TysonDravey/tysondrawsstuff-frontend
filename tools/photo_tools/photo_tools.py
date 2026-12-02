@@ -93,7 +93,10 @@ class App(tk.Tk):
         nb.add(self.posters, text="  Poster Mockups  ")
         nb.add(self.templates, text="  Templates  ")
         nb.add(self.frames, text="  Frame Corners  ")
-        nb.bind("<<NotebookTabChanged>>", lambda e: self.templates.refresh() if nb.index("current") == 1 else None)
+        self.small = SmallPrintsTab(nb, self)
+        nb.add(self.small, text="  8×10 Prints  ")
+        nb.bind("<<NotebookTabChanged>>", lambda e: self.templates.refresh() if nb.index("current") == 1
+                else self.small.load() if nb.index("current") == 3 and not self.small.rows else None)
         self.after(100, self._poll)
         self.posters.load_products()
 
@@ -1051,6 +1054,129 @@ class RoomEditor(tk.Toplevel):
 
 
 # =========================================================================== Frame Corners
+
+class SmallPrintsTab(ttk.Frame):
+    """Tick the paintings you have 8×10 prints of; Save sends only the changes to Strapi."""
+
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=8)
+        self.app, self.rows, self.want, self.busy = app, [], {}, False
+        self.thumbs: dict[str, ImageTk.PhotoImage] = {}   # documentId -> thumbnail (kept so Tk doesn't drop it)
+        ttk.Style(self).configure("Thumbs.Treeview", rowheight=self.THUMB + 8)
+        top = ttk.Frame(self)
+        top.pack(fill="x")
+        ttk.Label(top, text="Click a painting to tick or untick it, then Save. Ticked paintings show the "
+                            "8×10 print ($20 shipped) after the next Deploy Preview / Publish Live.",
+                  foreground="#555").pack(side="left")
+        ttk.Button(top, text="↻", width=3, command=self.load).pack(side="right")
+        lf = ttk.Frame(self)
+        lf.pack(fill="both", expand=True, pady=6)
+        self.tv = ttk.Treeview(lf, columns=("size", "state"), show="tree headings", selectmode="none",
+                               style="Thumbs.Treeview")
+        self.tv.heading("#0", text="Painting")
+        self.tv.heading("size", text="Size")
+        self.tv.heading("state", text="")
+        self.tv.column("#0", width=480)
+        self.tv.column("size", width=90, anchor="center")
+        self.tv.column("state", width=110)
+        sb = ttk.Scrollbar(lf, command=self.tv.yview)
+        self.tv.config(yscrollcommand=sb.set)
+        self.tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tv.bind("<ButtonRelease-1>", self.toggle)
+        bot = ttk.Frame(self)
+        bot.pack(fill="x")
+        self.save_btn = ttk.Button(bot, text="Save", command=self.save)
+        self.save_btn.pack(side="right")
+        self.status = ttk.Label(bot, text="", foreground="#335")
+        self.status.pack(side="left")
+
+    THUMB = 56
+
+    def load(self):
+        self.status.config(text="Loading paintings from Strapi…")
+
+        def done(rows):
+            self.rows = rows
+            self.want = {p["documentId"]: p["hasSmallPrint"] for p in rows}
+            self.draw()
+            self.load_thumbs([p for p in rows if p.get("thumb") and p["documentId"] not in self.thumbs])
+
+        self.app.run(pm.small_print_list, done,
+                     lambda e: (self.status.config(text="Couldn't load"), self.app.show_error(e)))
+
+    def load_thumbs(self, rows):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(p):
+            try:
+                im = pm.fetch(p["thumb"]).convert("RGB")
+            except Exception:   # a missing thumbnail just leaves the row without one
+                return
+            im = ImageOps.pad(im, (self.THUMB, self.THUMB), color=(240, 240, 240))
+            self.app.call(self.set_thumb, p["documentId"], im)
+
+        def work():
+            with ThreadPoolExecutor(8) as ex:
+                list(ex.map(one, rows))
+
+        self.app.run(work, lambda _r: None, lambda _e: None)
+
+    def set_thumb(self, iid, im):
+        self.thumbs[iid] = ImageTk.PhotoImage(im)
+        if self.tv.exists(iid):
+            self.tv.item(iid, image=self.thumbs[iid])
+
+    def draw(self):
+        self.tv.delete(*self.tv.get_children())
+        for p in self.rows:
+            on = self.want[p["documentId"]]
+            size = pm.painting_size(p)
+            changed = on != p["hasSmallPrint"]
+            extra = {"image": self.thumbs[p["documentId"]]} if p["documentId"] in self.thumbs else {}
+            self.tv.insert("", "end", iid=p["documentId"], **extra,
+                           text=("☑  " if on else "☐  ") + (p.get("title") or p["slug"]).replace(" - Original Art", ""),
+                           values=(f"{size[0]:g} × {size[1]:g}", ("changed" if changed else "")
+                                   + ("" if p["live"] else "  (draft)")))
+        n = sum(self.want.values())
+        todo = sum(self.want[p["documentId"]] != p["hasSmallPrint"] for p in self.rows)
+        self.status.config(text=f"{n} ticked" + (f" · {todo} unsaved change(s)" if todo else ""))
+
+    def toggle(self, e):
+        iid = self.tv.identify_row(e.y)
+        if iid and not self.busy:
+            self.want[iid] = not self.want[iid]
+            self.draw()
+            self.tv.see(iid)
+
+    def save(self):
+        todo = [p for p in self.rows if self.want[p["documentId"]] != p["hasSmallPrint"]]
+        if not todo or self.busy:
+            return
+        self.busy = True
+        self.save_btn.config(state="disabled")
+        want = dict(self.want)
+
+        def work():
+            for n, p in enumerate(todo, 1):
+                self.app.call(self.status.config, {"text": f"Saving {n}/{len(todo)}…"})
+                pm.set_small_print(p, want[p["documentId"]])
+            return len(todo)
+
+        def done(n):
+            self.busy = False
+            self.save_btn.config(state="normal")
+            self.draw()
+            self.status.config(text=f"Saved {n} change(s). The site shows them after the next Deploy Preview / Publish Live.")
+
+        def fail(e):
+            self.busy = False
+            self.save_btn.config(state="normal")
+            self.draw()
+            self.app.show_error(e)
+
+        self.app.run(work, done, fail)
+
 
 class FramesTab(ttk.Frame):
     def __init__(self, master, app: App):

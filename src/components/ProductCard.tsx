@@ -10,13 +10,16 @@ interface ProductCardProps {
   /** Poster listings: sell the print, so a sold original never makes the poster look unavailable. */
   poster?: boolean;
   posterPrice?: number;
+  /** 8×10 listing: price and link are for the small print. */
+  smallPrint?: boolean;
 }
 
-function PosterCard({ product, posterPrice }: { product: Product; posterPrice?: number }) {
+function PosterCard({ product, posterPrice, smallPrint = false }: { product: Product; posterPrice?: number; smallPrint?: boolean }) {
   const image = product.images?.[0];
   // ?view=poster: the product page opens on the "held up in the studio" photo of the print.
+  // The 8×10 listing jumps straight to the 8×10 box (#print).
   return (
-    <Link href={`/shop/${product.slug}/?view=poster`} className="group block">
+    <Link href={smallPrint ? `/shop/${product.slug}/#print` : `/shop/${product.slug}/?view=poster`} className="group block">
       <div className="aspect-[3/4] relative bg-card overflow-hidden">
         {image ? (
           <Image
@@ -29,13 +32,19 @@ function PosterCard({ product, posterPrice }: { product: Product; posterPrice?: 
         ) : (
           <div className="flex items-center justify-center h-full text-muted-foreground">No image available</div>
         )}
+        {product.hasSmallPrint && !smallPrint ? (
+          <span className="absolute top-2 left-2 rounded-sm bg-background/85 px-2 py-0.5 text-[12px] font-semibold tracking-wide">
+            8×10 too
+          </span>
+        ) : null}
       </div>
       <div className="pt-3 flex items-baseline justify-between gap-3">
         <h3 className="font-sans font-semibold text-[15px] group-hover:text-primary transition-colors">{displayTitle(product.title)}</h3>
         {posterPrice ? <span className="text-[15px] whitespace-nowrap">${posterPrice}</span> : null}
       </div>
       <p className="text-[13px] text-muted-foreground mt-0.5">
-        Poster print{product.hasSmallPrint ? ' · 8×10 too' : ''}{product.sold === true ? ' · original sold' : ' · original also available'}
+        {smallPrint ? '8×10 print · free shipping in Canada' : `Poster print${product.hasSmallPrint ? ' · 8×10 too' : ''}`}
+        {product.sold === true ? ' · original sold' : ' · original also available'}
       </p>
     </Link>
   );
@@ -43,8 +52,8 @@ function PosterCard({ product, posterPrice }: { product: Product; posterPrice?: 
 
 // Books, merch, the "all products" shop: the item on a dark card, title and price beneath.
 // (`featured` is kept for older callers; it no longer changes the look.)
-export default function ProductCard({ product, poster = false, posterPrice }: ProductCardProps) {
-  if (poster) return <PosterCard product={product} posterPrice={posterPrice} />;
+export default function ProductCard({ product, poster = false, posterPrice, smallPrint = false }: ProductCardProps) {
+  if (poster || smallPrint) return <PosterCard product={product} posterPrice={posterPrice} smallPrint={smallPrint} />;
 
   const show = activeShow(product);
   const sold = product.sold === true;

@@ -2,10 +2,12 @@ import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
 import ListingPage from '@/components/ListingPage';
 import ProductGrid from '@/components/ProductGrid';
+import PrintSizeSwitch from '@/components/PrintSizeSwitch';
 import {
   fetchPosterProductsPaginated,
   fetchCategoriesWithProducts,
   fetchGlobal,
+  fetchSmallPrintProducts,
 } from '@/lib/api';
 import { siteUrl } from '@/lib/site';
 import { formatPrice } from '@/lib/display';
@@ -57,10 +59,11 @@ export default async function PostersPagePaginated({ params }: PostersPagePagina
     notFound();
   }
 
-  const [{ products, pagination }, categories, globalSettings] = await Promise.all([
+  const [{ products, pagination }, categories, globalSettings, smallPrints] = await Promise.all([
     fetchPosterProductsPaginated(pageNum, 16),
     fetchCategoriesWithProducts(),
     fetchGlobal(),
+    fetchSmallPrintProducts(),
   ]);
 
   // If page number is too high, show 404
@@ -81,6 +84,7 @@ export default async function PostersPagePaginated({ params }: PostersPagePagina
         {' '}Free shipping within Canada.</>}
       pagination={{ ...pagination, baseUrl: '/posters' }}
     >
+      <PrintSizeSwitch current="posters" smallCount={smallPrints.length} />
       <ProductGrid products={products} poster posterPrice={posterPrice} />
     </ListingPage>
   );

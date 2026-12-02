@@ -776,6 +776,41 @@ def poster_products(all_paintings: bool = False) -> list[dict]:
     return rows
 
 
+def small_print_list() -> list[dict]:
+    """Every original painting (drafts too) with its hasSmallPrint tick, A to Z."""
+    sd = _sd()
+    hdr = sd.headers()
+    params = {"pagination[limit]": 200, "status": "draft", "sort[0]": "title:asc", "fields[0]": "title",
+              "fields[1]": "slug", "fields[2]": "description", "fields[3]": "hasSmallPrint",
+              "populate[images][fields][0]": "url", "populate[images][fields][1]": "formats"}
+    r = requests.get(sd.BASE + "/api/products", params=params, headers=hdr, timeout=60)
+    if r.status_code == 400 and "hasSmallPrint" in r.text:
+        raise RuntimeError("Strapi doesn't have the hasSmallPrint field yet (Railway still deploying?).")
+    r.raise_for_status()
+    pub = requests.get(sd.BASE + "/api/products", headers=hdr, timeout=60, params={**params, "status": "published"})
+    pub.raise_for_status()
+    live = {p["documentId"] for p in pub.json()["data"]}
+    rows = [p for p in r.json()["data"] if painting_size(p)
+            and not re.search(r"poster|towel|mug|shirt|trunks|^product-|^test-", p["slug"])]
+    for p in rows:
+        p["live"] = p["documentId"] in live
+        p["hasSmallPrint"] = bool(p.get("hasSmallPrint"))
+        first = (p.get("images") or [None])[0] or {}
+        p["thumb"] = ((first.get("formats") or {}).get("thumbnail") or {}).get("url") or first.get("url")
+    return rows
+
+
+def set_small_print(p: dict, on: bool) -> None:
+    """Tick or untick hasSmallPrint; a published product is published again so the site sees it."""
+    sd = _sd()
+    q = {"status": "published"} if p.get("live") else {}
+    u = requests.put(f"{sd.BASE}/api/products/{p['documentId']}", params=q, headers=sd.headers(), timeout=60,
+                     json={"data": {"hasSmallPrint": on}})
+    if not u.ok:
+        raise RuntimeError(f"{p['slug']}: update failed {u.status_code}: {u.text[:300]}")
+    p["hasSmallPrint"] = on
+
+
 def studio_photos(p: dict) -> list[str]:
     """Names of the templates behind this product's studio photos ("legacy" for the older ones)."""
     return [n for n in (template_of(i["name"]) for i in p["images"][1:]) if n]
