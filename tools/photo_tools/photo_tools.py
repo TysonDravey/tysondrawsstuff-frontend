@@ -1196,6 +1196,7 @@ class OrdersTab(ttk.Frame):
     def __init__(self, master, app: App):
         super().__init__(master, padding=8)
         self.app, self.rows, self.shown, self.cur = app, [], [], None
+        self.want: str | None = None   # order to select once loaded (from the tray)
         top = ttk.Frame(self)
         top.pack(fill="x")
         self.only_open = tk.BooleanVar(value=True)
@@ -1282,8 +1283,11 @@ class OrdersTab(ttk.Frame):
                                    f"${o['total']:,.2f}", state))
         todo = sum(1 for o in self.rows if not o["shipped"] and not o["refunded"])
         self.status.config(text=f"{len(self.rows)} orders · {todo} to ship")
+        if self.want and self.tv.exists(self.want):
+            keep, self.want = self.want, None
         if keep and self.tv.exists(keep):
             self.tv.selection_set(keep)
+            self.tv.see(keep)
 
     # ---- one order
     def show(self):
@@ -1410,7 +1414,11 @@ class FramesTab(ttk.Frame):
 
 
 def main():
-    App().mainloop()
+    app = App()
+    if "--orders" in sys.argv:   # from the tray: open on the Orders tab (and on this order, if given)
+        i = sys.argv.index("--orders")
+        app.orders.want = sys.argv[i + 1] if len(sys.argv) > i + 1 else None
+    app.mainloop()
 
 
 if __name__ == "__main__":

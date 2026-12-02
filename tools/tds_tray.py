@@ -327,6 +327,64 @@ def run_deploy(hook_key: str, branch: str, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Website orders (Stripe), checked every 10 minutes
+# ---------------------------------------------------------------------------
+
+ORDERS_SEEN = TOOLS_DIR / "photo_tools" / "orders_seen.json"   # order ids already announced (gitignored)
+ORDERS_EVERY = 600
+
+
+def _orders_mod():
+    sys.path.insert(0, str(TOOLS_DIR / "photo_tools"))
+    import orders  # tools/photo_tools/orders.py: reads Stripe with STRIPE_ADMIN_KEY
+    return orders
+
+
+def check_orders(announce: bool = True) -> None:
+    """Count orders waiting to ship and pop a notification for each new one."""
+    try:
+        om = _orders_mod()
+        if om.test_mode():
+            _state["orders"] = None   # only the test key: nothing real to watch
+            _refresh()
+            return
+        rows = om.orders(limit=100)
+    except Exception as e:
+        log(f"Order check failed: {e}")
+        return
+    first_run = not ORDERS_SEEN.exists()
+    seen = set() if first_run else set(json.loads(ORDERS_SEEN.read_text(encoding="utf-8")))
+    new = [o for o in rows if o["id"] not in seen]
+    ORDERS_SEEN.write_text(json.dumps(sorted(seen | {o["id"] for o in rows})), encoding="utf-8")
+    todo = [o for o in rows if not o["shipped"] and not o["refunded"]]
+    _state["orders"] = todo
+    _refresh()
+    if announce and not first_run:
+        for o in reversed(new):   # oldest first
+            notify(f"New order: {o['title']}, {o['variant']} (${o['total']:,.2f}) for {o['name']}. "
+                   f"Open TDS Admin to ship it.")
+
+
+def _orders_poll_loop() -> None:
+    while True:
+        check_orders()
+        time.sleep(ORDERS_EVERY)
+
+
+def _orders_label() -> str:
+    todo = _state.get("orders")
+    if todo is None:
+        return "📦  Orders"
+    return f"📦  Orders: {len(todo)} to ship" if todo else "📦  Orders: none to ship"
+
+
+def action_orders(icon, item):
+    todo = _state.get("orders") or []
+    _open_admin(["--orders"] + ([todo[0]["id"]] if todo else []))
+    _bg(lambda: (time.sleep(5), check_orders(False)))
+
+
+# ---------------------------------------------------------------------------
 # Icon
 # ---------------------------------------------------------------------------
 
@@ -354,7 +412,21 @@ _ICONS = {
 }
 
 
+def _with_badge(im: Image.Image) -> Image.Image:
+    """Orange square in the top-left corner: orders waiting to ship."""
+    im = im.copy()
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 0, 27, 27), fill=(0, 0, 0, 255))
+    d.rectangle((3, 3, 24, 24), fill=(255, 120, 0, 255))
+    return im
+
+
 def _current_icon() -> Image.Image:
+    im = _status_icon()
+    return _with_badge(im) if _state.get("orders") else im
+
+
+def _status_icon() -> Image.Image:
     s, d = _state["strapi"], _state["deploy"]
     if s == "unreachable" or "fail" in d or "error" in d:
         return _ICONS["error"]
@@ -382,7 +454,9 @@ def _refresh() -> None:
     if _icon is None:
         return
     _icon.icon = _current_icon()
-    _icon.title = f"TDS Railway | Strapi: {_strapi_label()} | {_state['deploy']}"[:127]
+    todo = _state.get("orders")
+    ship = f"{len(todo)} order(s) to ship | " if todo else ""
+    _icon.title = f"{ship}TDS Railway | Strapi: {_strapi_label()} | {_state['deploy']}"[:127]
     _icon.update_menu()
 
 
@@ -567,11 +641,15 @@ def action_describe(icon, item):
     _bg(wake_strapi)  # Strapi may be asleep; the editor's first load waits for it anyway
 
 
+def _open_admin(args: list[str] | None = None) -> None:
+    pyw = TOOLS_DIR / "venv" / "Scripts" / "pythonw.exe"
+    subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(TOOLS_DIR / "photo_tools" / "photo_tools.py"),
+                      *(args or [])], cwd=str(FRONTEND_DIR), creationflags=NO_WINDOW)
+
+
 def action_photo_tools(icon, item):
     """Opens TDS Admin (tools/photo_tools/photo_tools.py): orders, studio/room photos, templates, 8×10s, frame corners."""
-    pyw = TOOLS_DIR / "venv" / "Scripts" / "pythonw.exe"
-    subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(TOOLS_DIR / "photo_tools" / "photo_tools.py")],
-                     cwd=str(FRONTEND_DIR), creationflags=NO_WINDOW)
+    _open_admin()
     _bg(wake_strapi)  # the poster list comes from Strapi, which may be asleep
 
 
@@ -632,6 +710,7 @@ def build_menu() -> pystray.Menu:
         M("✏️  Open Strapi Admin", action_open_admin, default=True),
         M("⏰  Wake Strapi", action_wake, enabled=lambda i: not _state["busy"]),
         M("📝  Description Editor", action_describe),
+        M(lambda i: _orders_label(), action_orders),
         M("🛠️  TDS Admin (orders, photos, 8×10s)", action_photo_tools),
         S,
         M("🔍  Deploy Preview", action_deploy_preview, enabled=lambda i: not _state["busy"]),
@@ -676,6 +755,7 @@ def main():
     _icon = pystray.Icon("TDSRailway", _current_icon(), "TDS Railway", build_menu())
     log("Tray started.")
     threading.Thread(target=_railway_poll_loop, daemon=True, name="railway-status").start()
+    threading.Thread(target=_orders_poll_loop, daemon=True, name="orders").start()
     _icon.run(setup=lambda icon: (setattr(icon, "visible", True), _refresh()))
 
 
