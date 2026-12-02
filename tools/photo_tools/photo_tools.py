@@ -1387,6 +1387,9 @@ class OrdersTab(ttk.Frame):
         o = next((o for o in self.rows if sel and o["id"] == sel[0]), None)
         if o is None or o is self.cur:
             return
+        self.show_order(o)
+
+    def show_order(self, o: dict):
         self.cur = o
         self.head.config(text=f"{o['title']}: {o['variant']}")
         self.sub.config(text=f"{o['date']:%Y-%m-%d %H:%M} · ${o['total']:,.2f} {o['currency']}"
@@ -1457,12 +1460,14 @@ class OrdersTab(ttk.Frame):
 
         def done(_r):
             self.refunding = False
-            self.draw()
-            self.cur = None
-            self.show()
-            self.status.config(text=f"{o['title']}: refunded ${amt:,.2f}"
-                                    + (" · the original is for sale again (untick SOLD in Strapi if you ticked it)"
-                                       if release else ""))
+            self.draw()              # a refunded order leaves the "not shipped yet" list…
+            self.show_order(o)       # …but stays open here, showing it's refunded
+            msg = f"Refunded ${amt:,.2f} to {o['name'] or o['email']}."
+            if release:
+                msg += "\n\nThe original is for sale again on the website (untick SOLD in Strapi if you ticked it)."
+            msg += "\n\nStripe returns the money to their card; it can take 5–10 days to show on their statement."
+            self.status.config(text=f"{o['title']}: refunded ${amt:,.2f}")
+            messagebox.showinfo("Refunded", msg)
 
         def fail(e):
             self.refunding = False
