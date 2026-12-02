@@ -22,6 +22,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -34,6 +35,7 @@ TOOLS = HERE.parent
 FRONTEND = TOOLS.parent
 sys.path.insert(0, str(TOOLS / "etsy"))
 import poster_mockup as pm  # noqa: E402
+import orders  # noqa: E402
 
 FRAMES = FRONTEND / "scripts" / "frames"
 CORNERS = FRAMES / "corners"
@@ -80,7 +82,7 @@ def sample_art(shape: str = "portrait") -> Image.Image:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("TDS Photo Tools")
+        self.title("TDS Admin")
         self.geometry("1180x800")
         self.minsize(980, 680)
         self._q: queue.Queue = queue.Queue()
@@ -90,13 +92,22 @@ class App(tk.Tk):
         self.posters = PosterTab(nb, self)
         self.templates = TemplatesTab(nb, self)
         self.frames = FramesTab(nb, self)
+        self.orders = OrdersTab(nb, self)
+        nb.add(self.orders, text="  Orders  ")
         nb.add(self.posters, text="  Poster Mockups  ")
         nb.add(self.templates, text="  Templates  ")
         nb.add(self.frames, text="  Frame Corners  ")
         self.small = SmallPrintsTab(nb, self)
         nb.add(self.small, text="  8×10 Prints  ")
-        nb.bind("<<NotebookTabChanged>>", lambda e: self.templates.refresh() if nb.index("current") == 1
-                else self.small.load() if nb.index("current") == 3 and not self.small.rows else None)
+        def changed(_e):
+            tab = self.nametowidget(nb.select())
+            if tab is self.templates:
+                self.templates.refresh()
+            elif tab in (self.small, self.orders) and not tab.rows:
+                tab.load()
+
+        nb.bind("<<NotebookTabChanged>>", changed)
+        self.after(300, self.orders.load)   # Orders is the first tab
         self.after(100, self._poll)
         self.posters.load_products()
 
@@ -1176,6 +1187,151 @@ class SmallPrintsTab(ttk.Frame):
             self.app.show_error(e)
 
         self.app.run(work, done, fail)
+
+
+class OrdersTab(ttk.Frame):
+    """Website orders from Stripe. Pick one to see the label address; mark it shipped (with a tracking number)
+    and that's saved on the Stripe payment, so the list always knows what's left to send."""
+
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=8)
+        self.app, self.rows, self.shown, self.cur = app, [], [], None
+        top = ttk.Frame(self)
+        top.pack(fill="x")
+        self.only_open = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="Only orders not shipped yet", variable=self.only_open, command=self.draw
+                        ).pack(side="left")
+        ttk.Button(top, text="↻", width=3, command=self.load).pack(side="right")
+        self.mode = tk.Label(top, text="", fg="white", bg="#b3261e", font=("Segoe UI", 9, "bold"))
+        self.mode.pack(side="right", padx=8)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, pady=6)
+        lf = ttk.Frame(body)
+        lf.pack(side="left", fill="both", expand=True)
+        cols = (("date", "Date", 90), ("item", "Piece", 210), ("kind", "What", 80), ("who", "Buyer", 150),
+                ("total", "Total", 70), ("state", "Status", 110))
+        self.tv = ttk.Treeview(lf, columns=[c for c, _, _ in cols], show="headings", selectmode="browse")
+        for c, label, w in cols:
+            self.tv.heading(c, text=label)
+            self.tv.column(c, width=w, anchor="e" if c == "total" else "w")
+        self.tv.tag_configure("open", foreground="#9a3412")
+        self.tv.tag_configure("done", foreground="#555")
+        sb = ttk.Scrollbar(lf, command=self.tv.yview)
+        self.tv.config(yscrollcommand=sb.set)
+        self.tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tv.bind("<<TreeviewSelect>>", lambda e: self.show())
+
+        right = ttk.Frame(body, width=380)
+        right.pack(side="left", fill="y", padx=(12, 0))
+        right.pack_propagate(False)
+        self.head = ttk.Label(right, text="Pick an order", font=("Segoe UI", 13, "bold"), wraplength=370)
+        self.head.pack(anchor="w")
+        self.sub = ttk.Label(right, text="", foreground="#555", wraplength=370, justify="left")
+        self.sub.pack(anchor="w", pady=(0, 6))
+        self.pic = ttk.Label(right)
+        self.pic.pack(anchor="w")
+        ttk.Label(right, text="Ship to").pack(anchor="w", pady=(8, 0))
+        self.addr = tk.Text(right, height=6, width=44, font=("Segoe UI", 10), relief="solid", borderwidth=1)
+        self.addr.pack(anchor="w", fill="x")
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=4)
+        ttk.Button(row, text="Copy address", command=self.copy_address).pack(side="left")
+        ttk.Button(row, text="Open in Stripe", command=lambda: self.cur and webbrowser.open(orders.dashboard_url(self.cur))
+                   ).pack(side="left", padx=6)
+        sf = ttk.LabelFrame(right, text="Shipping", padding=6)
+        sf.pack(fill="x", pady=(8, 0))
+        row = ttk.Frame(sf)
+        row.pack(fill="x")
+        ttk.Label(row, text="Tracking #").pack(side="left")
+        self.tracking = tk.StringVar()
+        ttk.Entry(row, textvariable=self.tracking, width=26).pack(side="left", padx=6, fill="x", expand=True)
+        row = ttk.Frame(sf)
+        row.pack(fill="x", pady=(6, 0))
+        self.ship_btn = ttk.Button(row, text="Mark shipped", command=lambda: self.ship(True))
+        self.ship_btn.pack(side="left")
+        self.unship_btn = ttk.Button(row, text="Not shipped", command=lambda: self.ship(False))
+        self.unship_btn.pack(side="left", padx=6)
+        self.track_btn = ttk.Button(row, text="Track", command=lambda: self.cur and self.cur["tracking"]
+                                    and webbrowser.open(orders.tracking_url(self.cur["tracking"])))
+        self.track_btn.pack(side="left")
+        self.status = ttk.Label(self, text="", foreground="#335")
+        self.status.pack(anchor="w")
+
+    # ---- loading
+    def load(self):
+        self.status.config(text="Loading orders from Stripe…")
+
+        def done(rows):
+            self.rows = rows
+            test = orders.test_mode()
+            self.mode.config(text="  TEST MODE: test orders only (add STRIPE_ADMIN_KEY to .env.railway)  " if test else "")
+            self.draw()
+
+        self.app.run(orders.orders, done, lambda e: (self.status.config(text="Couldn't load orders"),
+                                                     self.app.show_error(e)))
+
+    def draw(self):
+        keep = self.cur["id"] if self.cur else None
+        self.shown = [o for o in self.rows if not (self.only_open.get() and (o["shipped"] or o["refunded"]))]
+        self.tv.delete(*self.tv.get_children())
+        for o in self.shown:
+            state = "refunded" if o["refunded"] else f"shipped {o['shipped']}" if o["shipped"] else "TO SHIP"
+            self.tv.insert("", "end", iid=o["id"], tags=("done" if o["shipped"] or o["refunded"] else "open",),
+                           values=(o["date"].strftime("%Y-%m-%d"), o["title"], o["variant"], o["name"],
+                                   f"${o['total']:,.2f}", state))
+        todo = sum(1 for o in self.rows if not o["shipped"] and not o["refunded"])
+        self.status.config(text=f"{len(self.rows)} orders · {todo} to ship")
+        if keep and self.tv.exists(keep):
+            self.tv.selection_set(keep)
+
+    # ---- one order
+    def show(self):
+        sel = self.tv.selection()
+        o = next((o for o in self.rows if sel and o["id"] == sel[0]), None)
+        if o is None or o is self.cur:
+            return
+        self.cur = o
+        self.head.config(text=f"{o['title']}: {o['variant']}")
+        self.sub.config(text=f"{o['date']:%Y-%m-%d %H:%M} · ${o['total']:,.2f} {o['currency']}"
+                             + (" · REFUNDED" if o["refunded"] else "")
+                             + f"\n{o['email']}" + (f" · {o['phone']}" if o["phone"] else ""))
+        self.addr.delete("1.0", "end")
+        self.addr.insert("1.0", orders.address_text(o))
+        self.tracking.set(o["tracking"])
+        self.ship_btn.config(text="Update tracking" if o["shipped"] else "Mark shipped")
+        self.pic.config(image="", text="")
+        if o["slug"]:
+            def got(im, o=o):
+                if o is self.cur and im is not None:
+                    self._pic = thumb(im, (360, 220))
+                    self.pic.config(image=self._pic)
+
+            def fetch(slug=o["slug"]):
+                p = pm.product(slug)
+                return pm.fetch(p["images"][0]["url"]).convert("RGB") if p and p.get("images") else None
+
+            self.app.run(fetch, got, lambda e: None)
+
+    def copy_address(self):
+        if self.cur:
+            self.clipboard_clear()
+            self.clipboard_append(orders.address_text(self.cur))
+            self.status.config(text="Address copied")
+
+    def ship(self, shipped: bool):
+        o = self.cur
+        if not o:
+            return
+        tracking = self.tracking.get()   # Tk values: read here
+
+        def done(_r):
+            self.draw()
+            self.ship_btn.config(text="Update tracking" if o["shipped"] else "Mark shipped")
+            self.status.config(text=f"{o['title']}: " + (f"shipped {o['shipped']}" if shipped else "back to not shipped")
+                               + " (saved in Stripe)")
+
+        self.app.run(lambda: orders.mark_shipped(o, tracking, shipped), done, self.app.show_error)
 
 
 class FramesTab(ttk.Frame):

@@ -568,7 +568,7 @@ def action_describe(icon, item):
 
 
 def action_photo_tools(icon, item):
-    """Opens Photo Tools (tools/photo_tools/photo_tools.py): studio poster photos, templates, frame corners."""
+    """Opens TDS Admin (tools/photo_tools/photo_tools.py): orders, studio/room photos, templates, 8×10s, frame corners."""
     pyw = TOOLS_DIR / "venv" / "Scripts" / "pythonw.exe"
     subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(TOOLS_DIR / "photo_tools" / "photo_tools.py")],
                      cwd=str(FRONTEND_DIR), creationflags=NO_WINDOW)
@@ -632,7 +632,7 @@ def build_menu() -> pystray.Menu:
         M("✏️  Open Strapi Admin", action_open_admin, default=True),
         M("⏰  Wake Strapi", action_wake, enabled=lambda i: not _state["busy"]),
         M("📝  Description Editor", action_describe),
-        M("🖼️  Photo Tools", action_photo_tools),
+        M("🛠️  TDS Admin (orders, photos, 8×10s)", action_photo_tools),
         S,
         M("🔍  Deploy Preview", action_deploy_preview, enabled=lambda i: not _state["busy"]),
         M("👀  Open Preview Site", action_open_preview),
