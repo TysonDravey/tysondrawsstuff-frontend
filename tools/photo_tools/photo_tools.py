@@ -1189,6 +1189,60 @@ class SmallPrintsTab(ttk.Frame):
         self.app.run(work, done, fail)
 
 
+class HoldButton(tk.Canvas):
+    """A button you press and hold: a bar fills over `seconds`; letting go early cancels."""
+
+    def __init__(self, master, text: str, command, seconds: float = 1.5, width: int = 340, color: str = "#b3261e"):
+        super().__init__(master, width=width, height=34, highlightthickness=0, bg="#f4f4f4", cursor="hand2")
+        self.command, self.seconds, self.color, self.w = command, seconds, color, width
+        self._t0, self._job, self.enabled = None, None, True
+        self.box = self.create_rectangle(1, 1, width - 1, 33, outline=color, width=2)
+        self.fill = self.create_rectangle(2, 2, 2, 32, outline="", fill="#f8d7d4")   # pale wash behind the text
+        self.bar = self.create_rectangle(2, 26, 2, 32, outline="", fill=color)       # the progress strip
+        self.label = self.create_text(width // 2, 15, text=text, fill=color, font=("Segoe UI", 10, "bold"))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Leave>", self._release)
+
+    def set_text(self, text: str):
+        self.itemconfig(self.label, text=text)
+
+    def set_enabled(self, on: bool):
+        self.enabled = on
+        c = self.color if on else "#aaa"
+        self.itemconfig(self.box, outline=c)
+        self.itemconfig(self.label, fill=c)
+        self.config(cursor="hand2" if on else "arrow")
+
+    def _press(self, _e):
+        if self.enabled and self._job is None:
+            self._t0 = time.time()
+            self._tick()
+
+    def _tick(self):
+        k = min(1.0, (time.time() - self._t0) / self.seconds)
+        x = 2 + (self.w - 4) * k
+        self.coords(self.fill, 2, 2, x, 32)
+        self.coords(self.bar, 2, 26, x, 32)
+        if k >= 1.0:
+            self._job = None
+            self._reset()
+            self.command()
+        else:
+            self._job = self.after(20, self._tick)
+
+    def _release(self, _e=None):
+        if self._job is not None:
+            self.after_cancel(self._job)
+            self._job = None
+            self._reset()
+
+    def _reset(self):
+        self.coords(self.fill, 2, 2, 2, 32)
+        self.coords(self.bar, 2, 26, 2, 32)
+        self.itemconfig(self.label, fill=self.color if self.enabled else "#aaa")
+
+
 class OrdersTab(ttk.Frame):
     """Website orders from Stripe. Pick one to see the label address; mark it shipped (with a tracking number)
     and that's saved on the Stripe payment, so the list always knows what's left to send."""
@@ -1256,6 +1310,19 @@ class OrdersTab(ttk.Frame):
         self.track_btn = ttk.Button(row, text="Track", command=lambda: self.cur and self.cur["tracking"]
                                     and webbrowser.open(orders.tracking_url(self.cur["tracking"])))
         self.track_btn.pack(side="left")
+        rf = ttk.LabelFrame(right, text="Refund", padding=6)
+        rf.pack(fill="x", pady=(8, 0))
+        row = ttk.Frame(rf)
+        row.pack(fill="x")
+        ttk.Label(row, text="Amount  $").pack(side="left")
+        self.refund_amt = tk.StringVar()
+        self.refund_amt.trace_add("write", lambda *_: self._refund_label())
+        ttk.Entry(row, textvariable=self.refund_amt, width=10).pack(side="left")
+        ttk.Label(row, text="(less = partial refund)", foreground="#777").pack(side="left", padx=6)
+        self.release = tk.BooleanVar(value=True)
+        self.release_cb = ttk.Checkbutton(rf, text="Put the original back up for sale", variable=self.release)
+        self.refund_btn = HoldButton(rf, "Hold to refund", self.do_refund)
+        self.refund_btn.pack(anchor="w", pady=(6, 0))
         self.status = ttk.Label(self, text="", foreground="#335")
         self.status.pack(anchor="w")
 
@@ -1277,7 +1344,9 @@ class OrdersTab(ttk.Frame):
         self.shown = [o for o in self.rows if not (self.only_open.get() and (o["shipped"] or o["refunded"]))]
         self.tv.delete(*self.tv.get_children())
         for o in self.shown:
-            state = "refunded" if o["refunded"] else f"shipped {o['shipped']}" if o["shipped"] else "TO SHIP"
+            part = o["refunded"] and o.get("refunded_amount", 0) < o["total"]
+            state = ("part refunded" if part else "refunded") if o["refunded"] else \
+                f"shipped {o['shipped']}" if o["shipped"] else "TO SHIP"
             self.tv.insert("", "end", iid=o["id"], tags=("done" if o["shipped"] or o["refunded"] else "open",),
                            values=(o["date"].strftime("%Y-%m-%d"), o["title"], o["variant"], o["name"],
                                    f"${o['total']:,.2f}", state))
@@ -1298,11 +1367,20 @@ class OrdersTab(ttk.Frame):
         self.cur = o
         self.head.config(text=f"{o['title']}: {o['variant']}")
         self.sub.config(text=f"{o['date']:%Y-%m-%d %H:%M} · ${o['total']:,.2f} {o['currency']}"
-                             + (" · REFUNDED" if o["refunded"] else "")
+                             + (f" · REFUNDED ${o.get('refunded_amount', 0):,.2f}" if o["refunded"] else "")
                              + f"\n{o['email']}" + (f" · {o['phone']}" if o["phone"] else ""))
         self.addr.delete("1.0", "end")
         self.addr.insert("1.0", orders.address_text(o))
         self.tracking.set(o["tracking"])
+        left = max(0.0, o["total"] - o.get("refunded_amount", 0))
+        self.refund_amt.set(f"{left:.2f}")
+        self.refund_btn.set_enabled(left > 0)
+        if o.get("original"):
+            self.release.set(True)
+            self.release_cb.pack(anchor="w", before=self.refund_btn, pady=(4, 0))
+        else:
+            self.release_cb.pack_forget()
+        self._refund_label()
         self.ship_btn.config(text="Update tracking" if o["shipped"] else "Mark shipped")
         self.pic.config(image="", text="")
         if o["slug"]:
@@ -1316,6 +1394,53 @@ class OrdersTab(ttk.Frame):
                 return pm.fetch(p["images"][0]["url"]).convert("RGB") if p and p.get("images") else None
 
             self.app.run(fetch, got, lambda e: None)
+
+    def _refund_label(self):
+        o = self.cur
+        if not o:
+            return
+        left = max(0.0, o["total"] - o.get("refunded_amount", 0))
+        if left <= 0:
+            self.refund_btn.set_text("Fully refunded")
+            return
+        try:
+            amt = float(self.refund_amt.get())
+        except ValueError:
+            self.refund_btn.set_text("Type an amount")
+            return
+        self.refund_btn.set_text(f"Hold to refund ${amt:,.2f}" + (" (all)" if abs(amt - left) < 0.005 else ""))
+
+    def do_refund(self):
+        o = self.cur
+        if not o:
+            return
+        left = max(0.0, o["total"] - o.get("refunded_amount", 0))
+        try:
+            amt = round(float(self.refund_amt.get()), 2)
+        except ValueError:
+            return
+        if not 0 < amt <= left + 0.005:
+            messagebox.showinfo("Refund", f"Refund between $0.01 and ${left:,.2f}.")
+            return
+        full = abs(amt - left) < 0.005 and o.get("refunded_amount", 0) == 0
+        release = bool(o.get("original")) and self.release.get()   # Tk values: read here
+        self.refund_btn.set_enabled(False)
+        self.status.config(text="Refunding…")
+
+        def done(_r):
+            self.draw()
+            self.cur = None
+            self.show()
+            self.status.config(text=f"{o['title']}: refunded ${amt:,.2f}"
+                                    + (" · the original is for sale again (untick SOLD in Strapi if you ticked it)"
+                                       if release else ""))
+
+        def fail(e):
+            self.refund_btn.set_enabled(True)
+            self.status.config(text="Refund failed")
+            self.app.show_error(e)
+
+        self.app.run(lambda: orders.refund(o, None if full else amt, release), done, fail)
 
     def copy_address(self):
         if self.cur:

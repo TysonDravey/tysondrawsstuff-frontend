@@ -6,7 +6,7 @@ Shipping is tracked on the Stripe payment itself, as metadata on its PaymentInte
 so there's nothing else to keep in step, and every past order is already here.
 
 Key: STRIPE_ADMIN_KEY in frontend/.env.railway — a restricted live key with
-  Checkout Sessions: Read, PaymentIntents: Write (Charges: Read for refunds).
+  Checkout Sessions: Read, PaymentIntents: Write, Charges: Read, Refunds: Write.
 Without it, the test key STRIPE_SECRET_KEY from .env.local is used (test orders only).
 """
 from __future__ import annotations
@@ -93,6 +93,8 @@ def _flatten(s: dict) -> dict:
         "shipped": pmd.get("tds_shipped", ""),
         "tracking": pmd.get("tds_tracking", ""),
         "refunded": bool(charge.get("refunded")) or (charge.get("amount_refunded") or 0) > 0,
+        "refunded_amount": (charge.get("amount_refunded") or 0) / 100,
+        "original": variant == "original" and bool(pmd.get("tds_original")),   # still counts as sold on the site
         "live": bool(s.get("livemode")),
     }
 
@@ -115,6 +117,31 @@ def mark_shipped(o: dict, tracking: str, shipped: bool = True) -> None:
     if not r.ok:
         raise RuntimeError(f"Stripe said no ({r.status_code}): {r.json().get('error', {}).get('message', r.text[:200])}")
     o["shipped"], o["tracking"] = date, (tracking.strip() if shipped else "")
+
+
+def refund(o: dict, amount: float | None = None, release_original: bool = False) -> None:
+    """Refund the order (all of it, or `amount` dollars). With release_original, the original also stops
+    counting as sold on the website (its payment loses the tds_original tag the checkout checks)."""
+    if not o.get("pi"):
+        raise RuntimeError("This order has no Stripe payment to refund.")
+    data = {"payment_intent": o["pi"], "reason": "requested_by_customer"}
+    if amount is not None:
+        data["amount"] = round(amount * 100)
+    r = requests.post(f"{API}/refunds", auth=(key(), ""), timeout=60, data=data)
+    if not r.ok:
+        msg = r.json().get("error", {}).get("message", r.text[:200])
+        if r.status_code in (401, 403):
+            msg += "\n\nThe Stripe key needs Refunds: Write (Stripe → Developers → API keys → edit the restricted key)."
+        raise RuntimeError(f"Stripe said no ({r.status_code}): {msg}")
+    o["refunded"] = True
+    o["refunded_amount"] = o.get("refunded_amount", 0) + (amount if amount is not None else o["total"])
+    if release_original and o.get("original"):
+        u = requests.post(f"{API}/payment_intents/{o['pi']}", auth=(key(), ""), timeout=60,
+                          data={"metadata[tds_original]": ""})
+        if not u.ok:
+            raise RuntimeError(f"Refunded, but couldn't put the original back up for sale ({u.status_code}): "
+                               f"{u.json().get('error', {}).get('message', u.text[:200])}")
+        o["original"] = False
 
 
 def dashboard_url(o: dict) -> str:
