@@ -119,6 +119,12 @@ def mark_shipped(o: dict, tracking: str, shipped: bool = True) -> None:
     o["shipped"], o["tracking"] = date, (tracking.strip() if shipped else "")
 
 
+def can_refund() -> bool:
+    """Whether this key may refund (a restricted key needs Refunds: Write; that includes reading them)."""
+    r = requests.get(f"{API}/refunds", params={"limit": 1}, auth=(key(), ""), timeout=30)
+    return r.ok
+
+
 def refund(o: dict, amount: float | None = None, release_original: bool = False) -> None:
     """Refund the order (all of it, or `amount` dollars). With release_original, the original also stops
     counting as sold on the website (its payment loses the tds_original tag the checkout checks)."""

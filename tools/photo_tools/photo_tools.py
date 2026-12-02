@@ -1321,7 +1321,10 @@ class OrdersTab(ttk.Frame):
         ttk.Label(row, text="(less = partial refund)", foreground="#777").pack(side="left", padx=6)
         self.release = tk.BooleanVar(value=True)
         self.release_cb = ttk.Checkbutton(rf, text="Put the original back up for sale", variable=self.release)
-        self.refund_btn = HoldButton(rf, "Hold to refund", self.do_refund)
+        self.refund_btn = HoldButton(rf, "Pick an order", self.do_refund)
+        self.refund_btn.set_enabled(False)
+        self.refund_ok: bool | None = None   # does the Stripe key allow refunds (checked on load)
+        self.refunding = False
         self.refund_btn.pack(anchor="w", pady=(6, 0))
         self.status = ttk.Label(self, text="", foreground="#335")
         self.status.pack(anchor="w")
@@ -1336,6 +1339,11 @@ class OrdersTab(ttk.Frame):
             self.mode.config(text="  TEST MODE: test orders only (add STRIPE_ADMIN_KEY to .env.railway)  " if test else "")
             self.draw()
 
+        def can(ok):
+            self.refund_ok = ok
+            self._refund_label()
+
+        self.app.run(orders.can_refund, can, lambda e: can(False))
         self.app.run(orders.orders, done, lambda e: (self.status.config(text="Couldn't load orders"),
                                                      self.app.show_error(e)))
 
@@ -1374,7 +1382,6 @@ class OrdersTab(ttk.Frame):
         self.tracking.set(o["tracking"])
         left = max(0.0, o["total"] - o.get("refunded_amount", 0))
         self.refund_amt.set(f"{left:.2f}")
-        self.refund_btn.set_enabled(left > 0)
         if o.get("original"):
             self.release.set(True)
             self.release_cb.pack(anchor="w", before=self.refund_btn, pady=(4, 0))
@@ -1396,19 +1403,24 @@ class OrdersTab(ttk.Frame):
             self.app.run(fetch, got, lambda e: None)
 
     def _refund_label(self):
-        o = self.cur
-        if not o:
-            return
-        left = max(0.0, o["total"] - o.get("refunded_amount", 0))
-        if left <= 0:
-            self.refund_btn.set_text("Fully refunded")
-            return
+        """Grey the refund button out unless this order can really be refunded right now, and say why."""
+        o, b = self.cur, self.refund_btn
+        left = max(0.0, o["total"] - o.get("refunded_amount", 0)) if o else 0.0
         try:
-            amt = float(self.refund_amt.get())
+            amt = round(float(self.refund_amt.get()), 2)
         except ValueError:
-            self.refund_btn.set_text("Type an amount")
-            return
-        self.refund_btn.set_text(f"Hold to refund ${amt:,.2f}" + (" (all)" if abs(amt - left) < 0.005 else ""))
+            amt = None
+        why = ("Pick an order" if not o
+               else "Refunding…" if self.refunding
+               else "No Stripe payment to refund" if not o.get("pi")
+               else "Fully refunded" if left <= 0
+               else "Checking the Stripe key…" if self.refund_ok is None
+               else "Key can't refund (add Refunds: Write in Stripe)" if not self.refund_ok
+               else "Type an amount" if amt is None or amt <= 0
+               else f"At most ${left:,.2f}" if amt > left + 0.005
+               else None)
+        b.set_enabled(why is None)
+        b.set_text(why or f"Hold to refund ${amt:,.2f}" + (" (all)" if abs(amt - left) < 0.005 else ""))
 
     def do_refund(self):
         o = self.cur
@@ -1424,10 +1436,12 @@ class OrdersTab(ttk.Frame):
             return
         full = abs(amt - left) < 0.005 and o.get("refunded_amount", 0) == 0
         release = bool(o.get("original")) and self.release.get()   # Tk values: read here
-        self.refund_btn.set_enabled(False)
+        self.refunding = True
+        self._refund_label()
         self.status.config(text="Refunding…")
 
         def done(_r):
+            self.refunding = False
             self.draw()
             self.cur = None
             self.show()
@@ -1436,7 +1450,8 @@ class OrdersTab(ttk.Frame):
                                        if release else ""))
 
         def fail(e):
-            self.refund_btn.set_enabled(True)
+            self.refunding = False
+            self._refund_label()
             self.status.config(text="Refund failed")
             self.app.show_error(e)
 
