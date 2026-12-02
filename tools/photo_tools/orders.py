@@ -6,7 +6,8 @@ Shipping is tracked on the Stripe payment itself, as metadata on its PaymentInte
 so there's nothing else to keep in step, and every past order is already here.
 
 Key: STRIPE_ADMIN_KEY in frontend/.env.railway — a restricted live key with
-  Checkout Sessions: Read, PaymentIntents: Write, Charges: Read, Refunds: Write.
+  Checkout Sessions: Read, PaymentIntents: Write, Charges: Write, Refunds: Write
+  (Stripe files refunds under Charges, so refunding needs Charges: Write).
 Without it, the test key STRIPE_SECRET_KEY from .env.local is used (test orders only).
 """
 from __future__ import annotations
@@ -119,10 +120,14 @@ def mark_shipped(o: dict, tracking: str, shipped: bool = True) -> None:
     o["shipped"], o["tracking"] = date, (tracking.strip() if shipped else "")
 
 
-def can_refund() -> bool:
-    """Whether this key may refund (a restricted key needs Refunds: Write; that includes reading them)."""
-    r = requests.get(f"{API}/refunds", params={"limit": 1}, auth=(key(), ""), timeout=30)
-    return r.ok
+def can_refund(pi: str | None) -> bool | None:
+    """Whether this key may refund, asked by refunding $0 of a real payment: Stripe refuses that either way
+    (nothing is refunded), with 403 if the key lacks the permission. Stripe only checks permissions after
+    finding the payment, so a made-up id can't be used. None = no payment to check against yet."""
+    if not pi:
+        return None
+    r = requests.post(f"{API}/refunds", data={"payment_intent": pi, "amount": 0}, auth=(key(), ""), timeout=30)
+    return r.status_code not in (401, 403)
 
 
 def refund(o: dict, amount: float | None = None, release_original: bool = False) -> None:
@@ -137,7 +142,8 @@ def refund(o: dict, amount: float | None = None, release_original: bool = False)
     if not r.ok:
         msg = r.json().get("error", {}).get("message", r.text[:200])
         if r.status_code in (401, 403):
-            msg += "\n\nThe Stripe key needs Refunds: Write (Stripe → Developers → API keys → edit the restricted key)."
+            msg = ("The Stripe key isn't allowed to refund yet. In Stripe → Developers → API keys, edit the "
+                   "TDS Admin key and set Charges: Write and Refunds: Write.")
         raise RuntimeError(f"Stripe said no ({r.status_code}): {msg}")
     o["refunded"] = True
     o["refunded_amount"] = o.get("refunded_amount", 0) + (amount if amount is not None else o["total"])

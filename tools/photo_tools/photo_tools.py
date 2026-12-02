@@ -143,7 +143,7 @@ class App(tk.Tk):
         self.after(80, self._poll)
 
     def show_error(self, e: Exception):
-        messagebox.showerror("Photo Tools", str(e) or type(e).__name__)
+        messagebox.showerror("TDS Admin", str(e) or type(e).__name__)
 
 
 # =========================================================================== Poster Mockups
@@ -317,7 +317,7 @@ class PosterTab(ttk.Frame):
 
     def pick_art(self):
         if not self.p:
-            messagebox.showinfo("Photo Tools", "Pick a product first.")
+            messagebox.showinfo("TDS Admin", "Pick a product first.")
             return
         f = filedialog.askopenfilename(title="Painting image", filetypes=PHOTO_TYPES)
         if f:
@@ -1348,6 +1348,9 @@ class OrdersTab(ttk.Frame):
             if self.cur:   # keep the open order as is (don't wipe a tracking number being typed)
                 rows = [self.cur if o["id"] == self.cur["id"] else o for o in rows]
             self.rows = rows
+            if self.refund_ok is None or not quiet:
+                pi = next((o["pi"] for o in rows if o.get("pi")), None)
+                self.app.run(lambda: orders.can_refund(pi), can, lambda e: can(False))
             test = orders.test_mode()
             self.mode.config(text="  TEST MODE: test orders only (add STRIPE_ADMIN_KEY to .env.railway)  " if test else "")
             self.draw()
@@ -1356,8 +1359,6 @@ class OrdersTab(ttk.Frame):
             self.refund_ok = ok
             self._refund_label()
 
-        if self.refund_ok is None or not quiet:
-            self.app.run(orders.can_refund, can, lambda e: can(False))
         self.app.run(orders.orders, done, (lambda e: log(f"Order refresh failed: {e}")) if quiet else
                      (lambda e: (self.status.config(text="Couldn't load orders"), self.app.show_error(e))))
 
@@ -1429,7 +1430,7 @@ class OrdersTab(ttk.Frame):
                else "No Stripe payment to refund" if not o.get("pi")
                else "Fully refunded" if left <= 0
                else "Checking the Stripe key…" if self.refund_ok is None
-               else "Key can't refund (add Refunds: Write in Stripe)" if not self.refund_ok
+               else "Key can't refund (Stripe key: Charges: Write)" if not self.refund_ok
                else "Type an amount" if amt is None or amt <= 0
                else f"At most ${left:,.2f}" if amt > left + 0.005
                else None)
