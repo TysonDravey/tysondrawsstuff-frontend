@@ -74,9 +74,19 @@ def poster_photo(p: dict) -> dict | None:
     return next((i for i in (p.get("images") or [])[1:] if "poster" in i["name"].lower()), None)
 
 
+SMALL_PREFIX = "8x10-"          # templates of someone holding an 8×10 print are named 8x10-…
+SMALL_TAG = "studio-8x10"
+
+
+def is_small(t: "Template") -> bool:
+    return t.name.startswith(SMALL_PREFIX)
+
+
 def upload_name(slug: str, t: "Template") -> str:
-    # Room photos get their own tag: the site's ?view=poster opens on the first *studio-poster* photo.
-    return f"{slug}-{'room-photo' if t.kind == 'room' else STUDIO_TAG}--{t.name}.jpg"
+    # Room and 8×10 photos get their own tags: the site's ?view=poster opens on the first *studio-poster*
+    # photo, and ?view=8x10 on the first *studio-8x10* one.
+    tag = "room-photo" if t.kind == "room" else SMALL_TAG if is_small(t) else STUDIO_TAG
+    return f"{slug}-{tag}--{t.name}.jpg"
 
 
 def template_of(image_name: str) -> str | None:
@@ -85,6 +95,8 @@ def template_of(image_name: str) -> str | None:
     stem = image_name.rsplit(".", 1)[0]
     if "-room-photo--" in stem:
         return stem.split("-room-photo--", 1)[1]
+    if f"-{SMALL_TAG}--" in stem:
+        return stem.split(f"-{SMALL_TAG}--", 1)[1]
     if f"-{STUDIO_TAG}--" in stem:
         return stem.split(f"-{STUDIO_TAG}--", 1)[1]
     return "legacy" if STUDIO_TAG in stem else None
@@ -813,7 +825,7 @@ def set_small_print(p: dict, on: bool) -> None:
 
 def studio_photos(p: dict) -> list[str]:
     """Names of the templates behind this product's studio photos ("legacy" for the older ones)."""
-    return [n for n in (template_of(i["name"]) for i in p["images"][1:]) if n]
+    return [n for n in (template_of(i["name"]) for i in p["images"][1:]) if n and not n.startswith(SMALL_PREFIX)]
 
 
 def add_studio_photo(p: dict, t: Template, art: Image.Image | None = None, replace_printful: bool = False,
@@ -838,6 +850,7 @@ def add_studio_photo(p: dict, t: Template, art: Image.Image | None = None, repla
                        files={"files": (upload_name(p["slug"], t), buf.getvalue(), "image/jpeg")},
                        data={"fileInfo": json.dumps({"alternativeText":
                              f"{name}, hanging on a wall at its real size" if t.kind == ROOM
+                             else f"{name} 8×10 print, held up in an art studio" if is_small(t)
                              else f"{name} poster print, held up in an art studio"})})
     if not up.ok:
         raise RuntimeError(f"Upload failed {up.status_code}: {up.text[:300]}")

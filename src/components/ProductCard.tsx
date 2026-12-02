@@ -17,9 +17,9 @@ interface ProductCardProps {
 function PosterCard({ product, posterPrice, smallPrint = false }: { product: Product; posterPrice?: number; smallPrint?: boolean }) {
   const image = product.images?.[0];
   // ?view=poster: the product page opens on the "held up in the studio" photo of the print.
-  // The 8×10 listing jumps straight to the 8×10 box (#print).
+  // The 8×10 listing opens on the 8×10 photo and jumps to the 8×10 box (#print).
   return (
-    <Link href={smallPrint ? `/shop/${product.slug}/#print` : `/shop/${product.slug}/?view=poster`} className="group block">
+    <Link href={smallPrint ? `/shop/${product.slug}/?view=8x10#print` : `/shop/${product.slug}/?view=poster`} className="group block">
       <div className="aspect-[3/4] relative bg-card overflow-hidden">
         {image ? (
           <Image

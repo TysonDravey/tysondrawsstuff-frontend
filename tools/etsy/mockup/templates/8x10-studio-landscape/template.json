@@ -1,0 +1,23 @@
+{
+  "label": "8\u00d710 print, studio (landscape)",
+  "corners": [
+    [
+      489.0,
+      526.0
+    ],
+    [
+      950.0,
+      526.0
+    ],
+    [
+      950.0,
+      895.0
+    ],
+    [
+      489.0,
+      895.0
+    ]
+  ],
+  "kind": "sheet",
+  "source": "Confident Artist Holding Blank Paper.png"
+}

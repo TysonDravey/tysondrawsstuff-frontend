@@ -406,7 +406,7 @@ class PosterTab(ttk.Frame):
             for n, p in enumerate(todo, 1):
                 self.app.call(self.say, f"[{n}/{len(todo)}] {p['slug']}…")
                 art = pm.fetch(p["images"][0]["url"]).convert("RGB")
-                fits = pm.fitting(art)
+                fits = [t for t in pm.fitting(art) if not pm.is_small(t)] or pm.fitting(art)   # posters, not 8×10s
                 shape = pm.shape_of(art.width, art.height)
                 k = turn.get(shape, 0)
                 t = fits[k % len(fits)] if rotate else fits[0]

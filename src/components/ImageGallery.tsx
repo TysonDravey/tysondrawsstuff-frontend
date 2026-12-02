@@ -32,10 +32,13 @@ export default function ImageGallery({ images, productTitle, productSlug, sold =
 
   const processed = getProductImages(productSlug, images);
 
-  // Arriving from the posters page (?view=poster): start on the photo of the print held up in the studio.
+  // Arriving from the posters page (?view=poster, or ?view=8x10 from the 8×10 prints page): start on the
+  // photo of that print held up in the studio.
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('view') !== 'poster') return;
-    const i = processed.findIndex(p => /studio[-_]poster/i.test(p.src));
+    const view = new URLSearchParams(window.location.search).get('view');
+    const tag = view === 'poster' ? /studio[-_]poster/i : view === '8x10' ? /studio[-_]8x10/i : null;
+    if (!tag) return;
+    const i = processed.findIndex(p => tag.test(p.src));
     if (i > 0) setSelected(i);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [productSlug]);

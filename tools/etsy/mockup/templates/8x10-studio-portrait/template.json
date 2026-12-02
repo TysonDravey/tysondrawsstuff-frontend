@@ -1,0 +1,23 @@
+{
+  "label": "8\u00d710 print, studio (portrait)",
+  "corners": [
+    [
+      579.0,
+      430.0
+    ],
+    [
+      922.0,
+      430.0
+    ],
+    [
+      922.0,
+      867.0
+    ],
+    [
+      579.0,
+      867.0
+    ]
+  ],
+  "kind": "sheet",
+  "source": "Artist Holding Blank 8\u00d710 Sheet.png"
+}
